@@ -68,7 +68,11 @@ func New(cfg Config) (*Daemon, error) {
 	}
 
 	hm := hosts.New(hosts.OSFS{}, cfg.HostsPath)
-	mon := &appmon.Monitor{Lister: appmon.OSALister{}, Quitter: appmon.OSAQuitter{}}
+	mon := &appmon.Monitor{
+		Lister:    appmon.OSALister{},
+		Frontmost: appmon.OSAFrontmost{},
+		Quitter:   appmon.OSAQuitter{},
+	}
 	if cfg.FrictionAppPath != "" {
 		mon.Launcher = appmon.LaunchctlFrictionLauncher{
 			BinaryPath: cfg.FrictionAppPath,

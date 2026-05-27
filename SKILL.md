@@ -58,7 +58,7 @@ CLI auto-detects target kind from syntax. You can also force it with prefixes.
 |---|---|---|
 | `twitter.com` | `domain` (system-wide via /etc/hosts + browser) | `attend block twitter.com` |
 | `reddit.com/r/all` | `path` (browser only — needs the extension) | `attend friction reddit.com/r/all` |
-| `app:Slack` | `app` (macOS app polled and quit on match) | `attend block app:Slack --schedule-json '...'` |
+| `app:Slack` | `app` (macOS app; blocks quit the app, friction overlays it when frontmost) | `attend block app:Slack --schedule-json '...'` |
 | `domain:foo.com` | force-domain | rarely needed |
 | `path:foo.com/x` | force-path | rarely needed |
 

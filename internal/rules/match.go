@@ -7,8 +7,8 @@ import (
 )
 
 // FrictionAppRequest is one app-level friction rule the daemon should
-// enforce: when the named app is running and not in cooldown, the user gets
-// a friction screen.
+// enforce: when the named app is frontmost and not in cooldown, the user gets
+// a friction overlay.
 type FrictionAppRequest struct {
 	RuleID   string         `json:"rule_id"`
 	App      string         `json:"app"`
@@ -22,7 +22,7 @@ type SystemPlan struct {
 	Domains []string
 	// Apps to quit on sight.
 	BlockedApps []string
-	// Apps to friction on sight (quit + show challenge).
+	// Apps to friction when frontmost.
 	FrictionApps []FrictionAppRequest
 }
 

@@ -2,7 +2,6 @@ package appmon
 
 import (
 	"errors"
-	"reflect"
 	"testing"
 	"time"
 
@@ -90,24 +89,25 @@ func frictionReq(ruleID, app string) rules.FrictionAppRequest {
 	}
 }
 
-func TestSweepFrictionQuitsAndLaunches(t *testing.T) {
+func TestSweepFrictionLaunchesOverlayForFrontmostApp(t *testing.T) {
 	q := &FakeQuitter{}
 	l := &FakeLauncher{}
 	m := &Monitor{
-		Lister:   &FakeLister{Apps: []string{"Discord", "Safari"}},
-		Quitter:  q,
-		Launcher: l,
+		Lister:    &FakeLister{Apps: []string{"Discord", "Safari"}},
+		Frontmost: &FakeFrontmost{App: "Discord"},
+		Quitter:   q,
+		Launcher:  l,
 	}
 	res, err := m.Sweep(nil, []rules.FrictionAppRequest{frictionReq("r1", "Discord")},
 		rules.Settings{}, time.Now())
 	if err != nil {
 		t.Fatalf("Sweep: %v", err)
 	}
-	if len(res) != 1 || !res[0].Quit || !res[0].Friction || res[0].FrictionRuleID != "r1" {
-		t.Fatalf("expected quit+friction for Discord/r1, got %+v", res)
+	if len(res) != 1 || res[0].Quit || !res[0].Friction || res[0].FrictionRuleID != "r1" {
+		t.Fatalf("expected overlay friction for Discord/r1, got %+v", res)
 	}
-	if !reflect.DeepEqual(q.QuitsSnapshot(), []string{"Discord"}) {
-		t.Errorf("Quits = %v, want [Discord]", q.QuitsSnapshot())
+	if len(q.QuitsSnapshot()) != 0 {
+		t.Errorf("friction should not quit apps, got %v", q.QuitsSnapshot())
 	}
 	launches := l.LaunchesSnapshot()
 	if len(launches) != 1 || launches[0].App != "Discord" {
@@ -119,9 +119,10 @@ func TestSweepFrictionRespectsCooldown(t *testing.T) {
 	q := &FakeQuitter{}
 	l := &FakeLauncher{}
 	m := &Monitor{
-		Lister:   &FakeLister{Apps: []string{"Discord"}},
-		Quitter:  q,
-		Launcher: l,
+		Lister:    &FakeLister{Apps: []string{"Discord"}},
+		Frontmost: &FakeFrontmost{App: "Discord"},
+		Quitter:   q,
+		Launcher:  l,
 	}
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	settings := rules.Settings{Cooldowns: map[string]time.Time{
@@ -142,6 +143,7 @@ func TestSweepFrictionDebouncesLaunches(t *testing.T) {
 	l := &FakeLauncher{}
 	m := &Monitor{
 		Lister:            &FakeLister{Apps: []string{"Discord"}},
+		Frontmost:         &FakeFrontmost{App: "Discord"},
 		Quitter:           q,
 		Launcher:          l,
 		MinLaunchInterval: 30 * time.Second,
@@ -163,30 +165,32 @@ func TestSweepFrictionDebouncesLaunches(t *testing.T) {
 	}
 }
 
-func TestSweepFrictionAppNotRunning(t *testing.T) {
+func TestSweepFrictionAppNotFrontmost(t *testing.T) {
 	l := &FakeLauncher{}
 	m := &Monitor{
-		Lister:   &FakeLister{Apps: []string{"Safari"}}, // Discord not running
-		Quitter:  &FakeQuitter{},
-		Launcher: l,
+		Lister:    &FakeLister{Apps: []string{"Discord", "Safari"}},
+		Frontmost: &FakeFrontmost{App: "Safari"},
+		Quitter:   &FakeQuitter{},
+		Launcher:  l,
 	}
 	_, _ = m.Sweep(nil, []rules.FrictionAppRequest{frictionReq("r1", "Discord")},
 		rules.Settings{}, time.Now())
 	if len(l.LaunchesSnapshot()) != 0 {
-		t.Errorf("should not launch friction when app not running")
+		t.Errorf("should not launch friction when app is not frontmost")
 	}
 }
 
-func TestSweepFrictionWithNoLauncherStillQuits(t *testing.T) {
+func TestSweepFrictionWithNoLauncherDoesNothing(t *testing.T) {
 	q := &FakeQuitter{}
 	m := &Monitor{
-		Lister:   &FakeLister{Apps: []string{"Discord"}},
-		Quitter:  q,
-		Launcher: nil,
+		Lister:    &FakeLister{Apps: []string{"Discord"}},
+		Frontmost: &FakeFrontmost{App: "Discord"},
+		Quitter:   q,
+		Launcher:  nil,
 	}
 	res, _ := m.Sweep(nil, []rules.FrictionAppRequest{frictionReq("r1", "Discord")},
 		rules.Settings{}, time.Now())
-	if len(res) != 1 || !res[0].Quit || res[0].Friction {
-		t.Errorf("with nil launcher, should still quit; got %+v", res)
+	if len(res) != 0 || len(q.QuitsSnapshot()) != 0 {
+		t.Errorf("with nil launcher, friction should be a no-op; got res=%+v quits=%v", res, q.QuitsSnapshot())
 	}
 }

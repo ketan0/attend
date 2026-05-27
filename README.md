@@ -9,8 +9,8 @@ driven by AI agents as well as humans.
 
 v0.1. Single-user, macOS-only. Working: block, friction, nudge, allow,
 recurring schedules, browser-side path-level enforcement, /etc/hosts-based
-domain enforcement, app polling/quit, native-app friction (SwiftUI overlay
-launched into the user's GUI session, with daemon-side cooldowns).
+domain enforcement, app polling/quit for blocks, native-app friction
+(SwiftUI overlay over the frontmost app, with daemon-side cooldowns).
 
 ## Components
 
@@ -24,7 +24,7 @@ launched into the user's GUI session, with daemon-side cooldowns).
   even when Chrome's Secure DNS bypasses `/etc/hosts`).
 - **`AttendFriction`** — minimal SwiftUI helper for native-app friction
   screens. Spawned by the daemon via `launchctl asuser` when a friction
-  rule matches a running native app; posts the result back to the daemon
+  rule matches the frontmost native app; posts the result back to the daemon
   to set a cooldown.
 
 ## Install
@@ -82,6 +82,7 @@ attend rm <id>
 ```
 attend (CLI) ──HTTP──► attendd ──┬──► /etc/hosts        (domain blocks)
                                  ├──► osascript quit    (app blocks)
+                                 ├──► AttendFriction    (app friction)
                                  └──► state file        (rules + settings)
                                           ▲
                                           │

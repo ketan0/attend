@@ -74,33 +74,31 @@ func reportResult(_ cfg: FrictionConfig, passed: Bool, intent: String?) {
 
 struct ChallengeView: View {
     let cfg: FrictionConfig
-    let onClose: (Bool) -> Void
+    let onClose: (Bool, String?) -> Void
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.92).ignoresSafeArea()
+            Color.black.ignoresSafeArea()
             VStack(spacing: 24) {
                 Text("attend").font(.system(size: 14, weight: .medium)).foregroundColor(.gray)
                 Text(cfg.target).font(.system(size: 32, weight: .semibold)).foregroundColor(.white)
 
                 switch cfg.level {
                 case .timer:
-                    TimerChallenge(seconds: cfg.timerSeconds) { onClose(true) }
+                    TimerChallenge(seconds: cfg.timerSeconds) { onClose(true, nil) }
                 case .intent:
                     IntentChallenge(target: cfg.target) { intent in
-                        // Caller-of-Window also reports intent; for v1 we just pass.
-                        _ = intent
-                        onClose(true)
+                        onClose(true, intent)
                     }
                 case .phrase:
-                    PhraseChallenge(phrase: cfg.phrase) { onClose(true) }
+                    PhraseChallenge(phrase: cfg.phrase) { onClose(true, nil) }
                 case .math:
-                    MathChallenge { onClose(true) }
+                    MathChallenge { onClose(true, nil) }
                 case .breath:
-                    TimerChallenge(seconds: cfg.timerSeconds) { onClose(true) } // placeholder
+                    TimerChallenge(seconds: cfg.timerSeconds) { onClose(true, nil) } // placeholder
                 }
 
-                Button("cancel — go back") { onClose(false) }
+                Button("cancel — go back") { onClose(false, nil) }
                     .keyboardShortcut(.escape)
                     .buttonStyle(.plain)
                     .foregroundColor(.gray)
@@ -200,6 +198,56 @@ struct MathChallenge: View {
 
 // MARK: - App
 
+func targetWindowRect(target: String) -> CGRect? {
+    guard let list = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements],
+        kCGNullWindowID
+    ) as? [[String: Any]] else {
+        return nil
+    }
+
+    return list.compactMap { info -> CGRect? in
+        guard
+            let owner = info[kCGWindowOwnerName as String] as? String,
+            owner == target,
+            let layer = info[kCGWindowLayer as String] as? Int,
+            layer == 0,
+            let bounds = info[kCGWindowBounds as String] as? [String: Any],
+            let x = bounds["X"] as? CGFloat,
+            let y = bounds["Y"] as? CGFloat,
+            let width = bounds["Width"] as? CGFloat,
+            let height = bounds["Height"] as? CGFloat,
+            width > 80,
+            height > 80
+        else {
+            return nil
+        }
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
+    .max { a, b in
+        a.width * a.height < b.width * b.height
+    }
+}
+
+func appKitRect(fromCGWindowRect rect: CGRect) -> NSRect {
+    let primaryMaxY = NSScreen.screens.first { $0.frame.origin == .zero }?.frame.maxY
+        ?? NSScreen.main?.frame.maxY
+        ?? rect.maxY
+    return NSRect(
+        x: rect.minX,
+        y: primaryMaxY - rect.minY - rect.height,
+        width: rect.width,
+        height: rect.height
+    )
+}
+
+func overlayRect(target: String) -> NSRect {
+    if let rect = targetWindowRect(target: target) {
+        return appKitRect(fromCGWindowRect: rect)
+    }
+    return NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 900, height: 700)
+}
+
 let cfg = FrictionConfig.parse(CommandLine.arguments)
 
 let app = NSApplication.shared
@@ -208,23 +256,35 @@ app.delegate = delegate
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow!
+    var frameTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let view = ChallengeView(cfg: cfg) { passed in
-            reportResult(cfg, passed: passed, intent: nil)
+        let view = ChallengeView(cfg: cfg) { passed, intent in
+            reportResult(cfg, passed: passed, intent: intent)
             NSApp.terminate(nil)
         }
-        window = NSWindow(
-            contentRect: NSScreen.main?.frame ?? .zero,
+        window = OverlayWindow(
+            contentRect: overlayRect(target: cfg.target),
             styleMask: [.borderless],
             backing: .buffered, defer: false)
         window.level = .screenSaver
-        window.isOpaque = false
-        window.backgroundColor = .clear
+        window.isOpaque = true
+        window.backgroundColor = .black
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.contentView = NSHostingView(rootView: view)
         window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
+
+        frameTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+            self.window.setFrame(overlayRect(target: cfg.target), display: true)
+        }
     }
+}
+
+class OverlayWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
 }
 
 app.setActivationPolicy(.regular)

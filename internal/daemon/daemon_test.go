@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
 	"time"
 
@@ -97,7 +96,7 @@ func TestDaemonEnforceWiresDomainsAndApps(t *testing.T) {
 	}
 }
 
-func TestDaemonEnforceFrictionAppQuitsAndLaunches(t *testing.T) {
+func TestDaemonEnforceFrictionAppLaunchesOverlay(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "rules.json"))
 	if err != nil {
@@ -124,15 +123,16 @@ func TestDaemonEnforceFrictionAppQuitsAndLaunches(t *testing.T) {
 		store: st,
 		hosts: hm,
 		mon: &appmon.Monitor{
-			Lister: lister, Quitter: quitter, Launcher: launcher,
+			Lister: lister, Frontmost: &appmon.FakeFrontmost{App: "Discord"},
+			Quitter: quitter, Launcher: launcher,
 			MinLaunchInterval: 30 * time.Second,
 		},
 		poke: make(chan struct{}, 1),
 	}
 	d.enforce()
 
-	if !reflect.DeepEqual(quitter.QuitsSnapshot(), []string{"Discord"}) {
-		t.Errorf("expected Discord quit, got %v", quitter.QuitsSnapshot())
+	if len(quitter.QuitsSnapshot()) != 0 {
+		t.Errorf("friction should not quit apps, got %v", quitter.QuitsSnapshot())
 	}
 	launches := launcher.LaunchesSnapshot()
 	if len(launches) != 1 || launches[0].App != "Discord" || launches[0].RuleID != "rf" {
@@ -153,8 +153,8 @@ func TestDaemonEnforceFrictionAppQuitsAndLaunches(t *testing.T) {
 	if got := len(launcher.LaunchesSnapshot()); got != 1 {
 		t.Errorf("during cooldown, expected no new launches; total = %d", got)
 	}
-	if got := len(quitter.QuitsSnapshot()); got != 1 {
-		t.Errorf("during cooldown, expected no new quits; total = %d", got)
+	if got := len(quitter.QuitsSnapshot()); got != 0 {
+		t.Errorf("during cooldown, expected no quits; total = %d", got)
 	}
 }
 
@@ -329,8 +329,8 @@ served:
 	now := time.Now()
 	_ = d.store.Put(rules.Rule{
 		ID: "r1", Action: rules.ActionBlock,
-		Target: rules.Target{Kind: rules.TargetDomain, Value: "x.com"},
-		Schedule: rules.Schedule{Kind: rules.ScheduleAlways},
+		Target:    rules.Target{Kind: rules.TargetDomain, Value: "x.com"},
+		Schedule:  rules.Schedule{Kind: rules.ScheduleAlways},
 		CreatedAt: now, UpdatedAt: now,
 	})
 

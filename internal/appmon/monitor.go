@@ -1,7 +1,5 @@
 // Package appmon polls running macOS apps. Block targets are quit on sight;
-// friction targets are quit and a friction screen is launched (so the user
-// must pass a challenge before the cooldown elapses and the app is allowed
-// to run undisturbed).
+// friction targets show a native overlay when the app is frontmost.
 //
 // The polling, quit, and friction-launch primitives are abstracted behind
 // interfaces so the decision logic is testable on any platform.
@@ -24,6 +22,11 @@ type Lister interface {
 	RunningApps() ([]string, error)
 }
 
+// Frontmost returns the name of the currently focused user-visible app.
+type Frontmost interface {
+	FrontmostApp() (string, error)
+}
+
 // Quitter requests an app exit by name.
 type Quitter interface {
 	Quit(name string) error
@@ -42,8 +45,7 @@ type SweepResult struct {
 	App     string
 	Quit    bool
 	QuitErr error
-	// Friction is true when the sweep also triggered a friction launch
-	// for this app (in addition to quitting it).
+	// Friction is true when the sweep triggered a friction overlay.
 	Friction       bool
 	FrictionErr    error
 	FrictionRuleID string
@@ -51,61 +53,68 @@ type SweepResult struct {
 
 // Monitor combines a Lister, Quitter, and (optional) FrictionLauncher.
 type Monitor struct {
-	Lister   Lister
-	Quitter  Quitter
-	Launcher FrictionLauncher
+	Lister    Lister
+	Frontmost Frontmost
+	Quitter   Quitter
+	Launcher  FrictionLauncher
 
 	// minLaunchInterval prevents the same friction window from being
-	// re-launched while the user is still presumably looking at it. The
-	// app gets quit on every sweep, but the friction screen is debounced.
+	// re-launched while the user is still presumably looking at it.
 	MinLaunchInterval time.Duration
 
 	mu             sync.Mutex
 	lastLaunchedAt map[string]time.Time // ruleID → last launch
 }
 
-// Sweep enacts the plan against currently-running apps. Block targets get
-// Quit; friction targets get Quit + Launch (debounced + cooldown-respecting).
+// Sweep enacts the plan against apps. Block targets get Quit when running;
+// friction targets get an overlay when frontmost (debounced +
+// cooldown-respecting).
 //
 // Matching is case-sensitive on macOS app names ("Slack", not "slack").
 func (m *Monitor) Sweep(blocked []string, friction []rules.FrictionAppRequest, settings rules.Settings, now time.Time) ([]SweepResult, error) {
 	if len(blocked) == 0 && len(friction) == 0 {
 		return nil, nil
 	}
-	running, err := m.Lister.RunningApps()
-	if err != nil {
-		return nil, fmt.Errorf("list running apps: %w", err)
-	}
-	runningSet := map[string]struct{}{}
-	for _, a := range running {
-		runningSet[a] = struct{}{}
-	}
 
 	var out []SweepResult
 
 	// Hard blocks first.
-	for _, b := range blocked {
-		if _, ok := runningSet[b]; !ok {
-			continue
+	if len(blocked) > 0 {
+		running, err := m.Lister.RunningApps()
+		if err != nil {
+			return nil, fmt.Errorf("list running apps: %w", err)
 		}
-		qerr := m.Quitter.Quit(b)
-		out = append(out, SweepResult{App: b, Quit: qerr == nil, QuitErr: qerr})
+		runningSet := map[string]struct{}{}
+		for _, a := range running {
+			runningSet[a] = struct{}{}
+		}
+
+		for _, b := range blocked {
+			if _, ok := runningSet[b]; !ok {
+				continue
+			}
+			qerr := m.Quitter.Quit(b)
+			out = append(out, SweepResult{App: b, Quit: qerr == nil, QuitErr: qerr})
+		}
 	}
 
-	// Friction: quit + launch challenge.
+	// Friction: cover the focused app with a challenge overlay.
+	if len(friction) == 0 || m.Launcher == nil {
+		return out, nil
+	}
+	frontmost, err := m.frontmostApp()
+	if err != nil {
+		return nil, fmt.Errorf("frontmost app: %w", err)
+	}
 	for _, f := range friction {
-		if _, ok := runningSet[f.App]; !ok {
+		if f.App != frontmost {
 			continue
 		}
 		if settings.IsCooledDown(f.RuleID, now) {
 			continue
 		}
 		res := SweepResult{App: f.App, FrictionRuleID: f.RuleID}
-		qerr := m.Quitter.Quit(f.App)
-		res.Quit = qerr == nil
-		res.QuitErr = qerr
-
-		if m.Launcher != nil && m.shouldLaunch(f.RuleID, now) {
+		if m.shouldLaunch(f.RuleID, now) {
 			lerr := m.Launcher.Launch(f)
 			res.Friction = lerr == nil
 			res.FrictionErr = lerr
@@ -116,6 +125,13 @@ func (m *Monitor) Sweep(blocked []string, friction []rules.FrictionAppRequest, s
 		out = append(out, res)
 	}
 	return out, nil
+}
+
+func (m *Monitor) frontmostApp() (string, error) {
+	if m.Frontmost == nil {
+		return "", nil
+	}
+	return m.Frontmost.FrontmostApp()
 }
 
 func (m *Monitor) shouldLaunch(ruleID string, now time.Time) bool {
@@ -160,6 +176,22 @@ func (OSALister) RunningApps() ([]string, error) {
 	return parts, nil
 }
 
+// OSAFrontmost returns the foreground app through System Events.
+type OSAFrontmost struct{}
+
+const osaFrontmost = `tell application "System Events"
+    set frontApp to first application process whose frontmost is true and background only is false
+    return name of frontApp
+end tell`
+
+func (OSAFrontmost) FrontmostApp() (string, error) {
+	out, err := exec.Command("osascript", "-e", osaFrontmost).Output()
+	if err != nil {
+		return "", fmt.Errorf("osascript frontmost: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
 // LaunchctlFrictionLauncher spawns the AttendFriction GUI helper as the
 // currently logged-in console user. The daemon runs as root (LaunchDaemon),
 // so we can't render a window directly — `launchctl asuser <uid>` runs the
@@ -170,12 +202,13 @@ type LaunchctlFrictionLauncher struct {
 }
 
 func (l LaunchctlFrictionLauncher) Launch(req rules.FrictionAppRequest) error {
-	uid, err := consoleUserUID()
+	cu, err := consoleUser()
 	if err != nil {
 		return fmt.Errorf("resolve console user: %w", err)
 	}
 	args := []string{
-		"asuser", uid,
+		"asuser", cu.UID,
+		"/usr/bin/sudo", "-u", cu.Name,
 		l.BinaryPath,
 		"--level", string(req.Friction.Level),
 		"--target", req.App,
@@ -195,22 +228,26 @@ func (l LaunchctlFrictionLauncher) Launch(req rules.FrictionAppRequest) error {
 	return nil
 }
 
-// consoleUserUID returns the UID of whoever owns /dev/console (the active
-// GUI user). Returns an error if no one is logged in or the resolution fails.
-func consoleUserUID() (string, error) {
+type consoleUserInfo struct {
+	Name string
+	UID  string
+}
+
+// consoleUser returns whoever owns /dev/console (the active GUI user).
+func consoleUser() (consoleUserInfo, error) {
 	out, err := exec.Command("stat", "-f%Su", "/dev/console").Output()
 	if err != nil {
-		return "", err
+		return consoleUserInfo{}, err
 	}
 	name := strings.TrimSpace(string(out))
 	if name == "" || name == "root" {
-		return "", fmt.Errorf("no logged-in user")
+		return consoleUserInfo{}, fmt.Errorf("no logged-in user")
 	}
 	u, err := user.Lookup(name)
 	if err != nil {
-		return "", err
+		return consoleUserInfo{}, err
 	}
-	return u.Uid, nil
+	return consoleUserInfo{Name: name, UID: u.Uid}, nil
 }
 
 // OSAQuitter sends a quit AppleEvent to a named app.
@@ -245,6 +282,19 @@ func (f *FakeLister) RunningApps() ([]string, error) {
 	out := make([]string, len(f.Apps))
 	copy(out, f.Apps)
 	return out, nil
+}
+
+// FakeFrontmost is a controllable Frontmost implementation.
+type FakeFrontmost struct {
+	App string
+	Err error
+}
+
+func (f *FakeFrontmost) FrontmostApp() (string, error) {
+	if f.Err != nil {
+		return "", f.Err
+	}
+	return f.App, nil
 }
 
 // FakeQuitter records quit calls and optionally returns errors per app.
