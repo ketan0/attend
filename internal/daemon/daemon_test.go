@@ -158,6 +158,49 @@ func TestDaemonEnforceFrictionAppLaunchesOverlay(t *testing.T) {
 	}
 }
 
+func TestDaemonEnforceIncludesActiveFocusRules(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "rules.json"))
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	now := time.Now()
+	until := now.Add(time.Hour)
+	f := rules.Focus{
+		ID:   "f1",
+		Name: "Writing",
+		Rules: []rules.Rule{
+			{
+				ID: "f1/r1", Action: rules.ActionBlock,
+				Target:    rules.Target{Kind: rules.TargetApp, Value: "Slack"},
+				Schedule:  rules.Schedule{Kind: rules.ScheduleAlways},
+				CreatedAt: now, UpdatedAt: now,
+			},
+		},
+		ActiveUntil: &until,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := st.PutFocus(f); err != nil {
+		t.Fatalf("PutFocus: %v", err)
+	}
+
+	lister := &appmon.FakeLister{Apps: []string{"Slack"}}
+	quitter := &appmon.FakeQuitter{}
+	d := &Daemon{
+		cfg:   Config{Logger: log.New(io.Discard, "", 0)},
+		store: st,
+		hosts: hosts.New(newMemHostsFS(), "/etc/hosts"),
+		mon:   &appmon.Monitor{Lister: lister, Quitter: quitter},
+		poke:  make(chan struct{}, 1),
+	}
+	d.enforce()
+	quits := quitter.QuitsSnapshot()
+	if len(quits) != 1 || quits[0] != "Slack" {
+		t.Errorf("focus app quits = %v, want [Slack]", quits)
+	}
+}
+
 func TestDaemonEnforcePathAllowDropsDomainBlock(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "rules.json"))

@@ -23,7 +23,7 @@ async function poll() {
     if (!resp.ok) return;
     const data = await resp.json();
     await chrome.storage.local.set({
-      rules: data.rules || [],
+      rules: data.effective_rules || data.rules || [],
       activeNow: data.active_now || [],
       paused: !!data.paused,
       injections: data.injections || [],

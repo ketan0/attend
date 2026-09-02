@@ -7,10 +7,11 @@ driven by AI agents as well as humans.
 
 ## Status
 
-v0.1. Single-user, macOS-only. Working: block, friction, nudge, allow,
-recurring schedules, browser-side path-level enforcement, /etc/hosts-based
-domain enforcement, app polling/quit for blocks, native-app friction
-(SwiftUI overlay over the frontmost app, with daemon-side cooldowns).
+v0.1. Single-user, macOS-only. Working: focus bundles, block, friction,
+nudge, allow, recurring schedules, browser-side path-level enforcement,
+/etc/hosts-based domain enforcement, app polling/quit for blocks, native-app friction
+(SwiftUI overlay over the frontmost app, with daemon-side cooldowns), and
+user-session app activation pokes for low-latency app friction.
 
 ## Components
 
@@ -26,6 +27,10 @@ domain enforcement, app polling/quit for blocks, native-app friction
   screens. Spawned by the daemon via `launchctl asuser` when a friction
   rule matches the frontmost native app; posts the result back to the daemon
   to set a cooldown.
+- **`AttendWatch`** — user LaunchAgent that listens for macOS app activation
+  notifications and pokes the daemon to enforce immediately.
+- **`AttendMenu`** — minimal menu bar app for seeing the active focus and
+  starting/stopping saved focuses.
 
 ## Install
 
@@ -57,6 +62,12 @@ attend block app:Slack --schedule-json '{"tz":"America/Los_Angeles","windows":[{
 # Friction (default level: intent — type why you're opening this)
 attend friction reddit.com --cooldown 10m
 
+# Focus bundle
+attend focus create Writing
+attend focus add Writing block app:Slack
+attend focus add Writing friction reddit.com --cooldown 30m
+attend focus start Writing --for 90m
+
 # Nudge
 attend nudge youtube.com --message "is this the move?"
 
@@ -85,6 +96,13 @@ attend (CLI) ──HTTP──► attendd ──┬──► /etc/hosts        (d
                                  ├──► AttendFriction    (app friction)
                                  └──► state file        (rules + settings)
                                           ▲
+                                          │
+                              AttendMenu starts/stops focuses,
+                              displays remaining time
+                                          │
+                              active focuses expand into effective rules
+                                          │
+                              AttendWatch posts /v1/enforce on app activation
                                           │
                               browser extension polls /v1/status,
                               renders block / friction overlays at

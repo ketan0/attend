@@ -32,6 +32,8 @@ type Server struct {
 	Now            Clock
 	NewID          IDGen
 	NewInjectionID IDGen
+	NewFocusID     IDGen
+	EnforceNow     func()
 	// PageJobs brokers ephemeral RPC requests between the CLI and the
 	// browser extension (tab dumps, page execs). Created by New; tests can
 	// substitute.
@@ -47,6 +49,7 @@ func New(s store.Store) *Server {
 		Now:            time.Now,
 		NewID:          defaultID,
 		NewInjectionID: defaultInjectionID,
+		NewFocusID:     defaultFocusID,
 		PageJobs:       jobs.New(16),
 	}
 }
@@ -58,6 +61,10 @@ func defaultID() string {
 
 func defaultInjectionID() string {
 	return "inj_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
+}
+
+func defaultFocusID() string {
+	return "f_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
 }
 
 // Handler returns an http.Handler that mounts every API route.
@@ -72,7 +79,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /v1/rules/{id}", s.handleDeleteRule)
 	mux.HandleFunc("POST /v1/pause", s.handlePause)
 	mux.HandleFunc("POST /v1/resume", s.handleResume)
+	mux.HandleFunc("POST /v1/enforce", s.handleEnforce)
 	mux.HandleFunc("POST /v1/friction/result", s.handleFrictionResult)
+
+	mux.HandleFunc("GET /v1/focuses", s.handleListFocuses)
+	mux.HandleFunc("POST /v1/focuses", s.handleCreateFocus)
+	mux.HandleFunc("GET /v1/focuses/{id}", s.handleGetFocus)
+	mux.HandleFunc("DELETE /v1/focuses/{id}", s.handleDeleteFocus)
+	mux.HandleFunc("POST /v1/focuses/{id}/rules", s.handleAddFocusRule)
+	mux.HandleFunc("POST /v1/focuses/{id}/start", s.handleStartFocus)
+	mux.HandleFunc("POST /v1/focuses/{id}/stop", s.handleStopFocus)
 
 	mux.HandleFunc("GET /v1/injections", s.handleListInjections)
 	mux.HandleFunc("POST /v1/injections", s.handleCreateInjection)
@@ -110,35 +126,43 @@ func writeErr(w http.ResponseWriter, status int, code, msg string) {
 
 // StatusResponse is the JSON shape returned by GET /v1/status.
 type StatusResponse struct {
-	Version     string            `json:"version"`
-	Now         time.Time         `json:"now"`
-	Paused      bool              `json:"paused"`
-	PausedUntil *time.Time        `json:"paused_until,omitempty"`
-	Rules       []rules.Rule      `json:"rules"`
-	ActiveNow   []string          `json:"active_now"` // IDs of rules currently active
-	Settings    rules.Settings    `json:"settings"`
-	Injections  []rules.Injection `json:"injections"`
+	Version        string            `json:"version"`
+	Now            time.Time         `json:"now"`
+	Paused         bool              `json:"paused"`
+	PausedUntil    *time.Time        `json:"paused_until,omitempty"`
+	Rules          []rules.Rule      `json:"rules"`
+	Focuses        []rules.Focus     `json:"focuses"`
+	ActiveFocuses  []string          `json:"active_focuses"`
+	EffectiveRules []rules.Rule      `json:"effective_rules"`
+	ActiveNow      []string          `json:"active_now"` // IDs of rules currently active
+	Settings       rules.Settings    `json:"settings"`
+	Injections     []rules.Injection `json:"injections"`
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	now := s.Now()
 	settings := s.Store.Settings()
 	all := s.Store.List()
-	active := make([]string, 0, len(all))
-	for _, rl := range all {
+	focuses := s.Store.ListFocuses()
+	effective := rules.EffectiveRules(all, focuses, now)
+	active := make([]string, 0, len(effective))
+	for _, rl := range effective {
 		if rl.Schedule.IsActive(now) {
 			active = append(active, rl.ID)
 		}
 	}
 	writeJSON(w, http.StatusOK, StatusResponse{
-		Version:     s.Version,
-		Now:         now,
-		Paused:      settings.IsPaused(now),
-		PausedUntil: settings.PausedUntil,
-		Rules:       all,
-		ActiveNow:   active,
-		Settings:    settings,
-		Injections:  s.Store.ListInjections(),
+		Version:        s.Version,
+		Now:            now,
+		Paused:         settings.IsPaused(now),
+		PausedUntil:    settings.PausedUntil,
+		Rules:          all,
+		Focuses:        focuses,
+		ActiveFocuses:  rules.ActiveFocusIDs(focuses, now),
+		EffectiveRules: effective,
+		ActiveNow:      active,
+		Settings:       settings,
+		Injections:     s.Store.ListInjections(),
 	})
 }
 
@@ -480,6 +504,276 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, settings)
+}
+
+type EnforceResponse struct {
+	Enforced bool `json:"enforced"`
+}
+
+func (s *Server) handleEnforce(w http.ResponseWriter, r *http.Request) {
+	if s.EnforceNow != nil {
+		s.EnforceNow()
+	}
+	writeJSON(w, http.StatusOK, EnforceResponse{Enforced: true})
+}
+
+// --- /v1/focuses ------------------------------------------------------------
+
+type CreateFocusRequest struct {
+	ID          string                   `json:"id,omitempty"`
+	Name        string                   `json:"name"`
+	Description string                   `json:"description,omitempty"`
+	Recurring   *rules.RecurringSchedule `json:"recurring,omitempty"`
+}
+
+func (s *Server) handleListFocuses(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.Store.ListFocuses())
+}
+
+func (s *Server) handleCreateFocus(w http.ResponseWriter, r *http.Request) {
+	var req CreateFocusRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_focus", "name is required")
+		return
+	}
+	for _, f := range s.Store.ListFocuses() {
+		if f.Name == name {
+			writeErr(w, http.StatusConflict, "conflict",
+				"a focus already has name "+name)
+			return
+		}
+	}
+
+	now := s.Now()
+	id := req.ID
+	if id == "" {
+		id = s.NewFocusID()
+	} else if _, ok := s.Store.GetFocus(id); ok {
+		writeErr(w, http.StatusConflict, "conflict",
+			"a focus already has id "+id)
+		return
+	}
+	var sched *rules.Schedule
+	if req.Recurring != nil {
+		s := rules.Schedule{Kind: rules.ScheduleRecurring, Recurring: req.Recurring}
+		sched = &s
+	}
+	f := rules.Focus{
+		ID:          id,
+		Name:        name,
+		Description: req.Description,
+		Schedule:    sched,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := f.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_focus", err.Error())
+		return
+	}
+	if err := s.Store.PutFocus(f); err != nil {
+		writeErr(w, http.StatusInternalServerError, "store_write", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, f)
+}
+
+func (s *Server) handleGetFocus(w http.ResponseWriter, r *http.Request) {
+	f, ok := s.focusByRef(r.PathValue("id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "not_found", "no focus "+r.PathValue("id"))
+		return
+	}
+	writeJSON(w, http.StatusOK, f)
+}
+
+func (s *Server) handleDeleteFocus(w http.ResponseWriter, r *http.Request) {
+	f, ok := s.focusByRef(r.PathValue("id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "not_found", "no focus "+r.PathValue("id"))
+		return
+	}
+	ok, err := s.Store.DeleteFocus(f.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "store_write", err.Error())
+		return
+	}
+	if !ok {
+		writeErr(w, http.StatusNotFound, "not_found", "no focus "+r.PathValue("id"))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": f.ID})
+}
+
+type AddFocusRuleRequest struct {
+	ID       string                `json:"id,omitempty"`
+	Action   rules.Action          `json:"action"`
+	Target   rules.Target          `json:"target"`
+	Friction *rules.FrictionConfig `json:"friction,omitempty"`
+	Message  string                `json:"message,omitempty"`
+	Replace  bool                  `json:"replace,omitempty"`
+}
+
+func (s *Server) handleAddFocusRule(w http.ResponseWriter, r *http.Request) {
+	f, ok := s.focusByRef(r.PathValue("id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "not_found", "no focus "+r.PathValue("id"))
+		return
+	}
+	var req AddFocusRuleRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
+		return
+	}
+	now := s.Now()
+	rule, err := s.buildRuleFromFocusAdd(f.ID, req, now)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_rule", err.Error())
+		return
+	}
+
+	replacing := ""
+	replaced := false
+	if req.Replace {
+		for i, e := range f.Rules {
+			if e.Target.Canonical() == rule.Target.Canonical() {
+				replacing = e.ID
+				rule.ID = e.ID
+				rule.CreatedAt = e.CreatedAt
+				f.Rules[i] = rule
+				replaced = true
+				break
+			}
+		}
+	}
+	if !replaced {
+		if c := rules.FindConflict(rule, f.Rules, replacing); c != nil {
+			writeErr(w, http.StatusConflict, "conflict",
+				fmt.Sprintf("%s (existing rule: %s). Pass replace=true to overwrite.",
+					c.Reason, c.ExistingID))
+			return
+		}
+		f.Rules = append(f.Rules, rule)
+	}
+
+	f.UpdatedAt = now
+	if err := f.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_focus", err.Error())
+		return
+	}
+	if err := s.Store.PutFocus(f); err != nil {
+		writeErr(w, http.StatusInternalServerError, "store_write", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, f)
+}
+
+func (s *Server) buildRuleFromFocusAdd(focusID string, req AddFocusRuleRequest, now time.Time) (rules.Rule, error) {
+	id := req.ID
+	if id == "" {
+		id = focusID + "/" + s.NewID()
+	}
+	rule := rules.Rule{
+		ID:        id,
+		Action:    req.Action,
+		Target:    req.Target,
+		Schedule:  rules.Schedule{Kind: rules.ScheduleAlways},
+		Friction:  req.Friction,
+		Message:   req.Message,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if rule.Target.Kind == rules.TargetDomain || rule.Target.Kind == rules.TargetPath {
+		rule.Target.Value = rules.NormalizeWebTargetValue(rule.Target.Value)
+	}
+	if rule.Action == rules.ActionFriction && rule.Friction != nil && rule.Friction.Cooldown == 0 {
+		rule.Friction.Cooldown = rules.Duration(5 * time.Minute)
+	}
+	if err := rule.Validate(); err != nil {
+		return rules.Rule{}, err
+	}
+	return rule, nil
+}
+
+type StartFocusRequest struct {
+	For   string     `json:"for,omitempty"`
+	Until *time.Time `json:"until,omitempty"`
+}
+
+func (s *Server) handleStartFocus(w http.ResponseWriter, r *http.Request) {
+	f, ok := s.focusByRef(r.PathValue("id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "not_found", "no focus "+r.PathValue("id"))
+		return
+	}
+	var req StartFocusRequest
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
+			return
+		}
+	}
+	if req.For != "" && req.Until != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_input", "specify at most one of for/until")
+		return
+	}
+	now := s.Now()
+	var until time.Time
+	switch {
+	case req.For != "":
+		d, err := time.ParseDuration(req.For)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "bad_duration", err.Error())
+			return
+		}
+		until = now.Add(d)
+	case req.Until != nil:
+		until = *req.Until
+	default:
+		until = now.AddDate(100, 0, 0)
+	}
+	f.ActiveUntil = &until
+	f.UpdatedAt = now
+	if err := f.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_focus", err.Error())
+		return
+	}
+	if err := s.Store.PutFocus(f); err != nil {
+		writeErr(w, http.StatusInternalServerError, "store_write", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, f)
+}
+
+func (s *Server) handleStopFocus(w http.ResponseWriter, r *http.Request) {
+	f, ok := s.focusByRef(r.PathValue("id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "not_found", "no focus "+r.PathValue("id"))
+		return
+	}
+	f.ActiveUntil = nil
+	f.UpdatedAt = s.Now()
+	if err := s.Store.PutFocus(f); err != nil {
+		writeErr(w, http.StatusInternalServerError, "store_write", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, f)
+}
+
+func (s *Server) focusByRef(ref string) (rules.Focus, bool) {
+	if f, ok := s.Store.GetFocus(ref); ok {
+		return f, true
+	}
+	for _, f := range s.Store.ListFocuses() {
+		if f.Name == ref {
+			return f, true
+		}
+	}
+	return rules.Focus{}, false
 }
 
 // --- /v1/injections ----------------------------------------------------------

@@ -3,6 +3,10 @@
 /dist/
 /swift/AttendFriction/AttendFriction
 /swift/AttendFriction/*.dSYM
+/swift/AttendWatch/AttendWatch
+/swift/AttendWatch/*.dSYM
+/swift/AttendMenu/AttendMenu
+/swift/AttendMenu/*.dSYM
 
 # Local state
 attendd.log

@@ -5,9 +5,10 @@ description: Shape and guide computer attention by creating block / friction / n
 
 # attend
 
-`attend` is a CLI for "attention design" — block, friction, and nudge rules
-applied to domains, paths, and macOS apps. The CLI is a thin client over a
-local daemon (`attendd`) that persists rules and enforces them.
+`attend` is a CLI for "attention design" — named focuses plus block,
+friction, and nudge rules applied to domains, paths, and macOS apps. The CLI
+is a thin client over a local daemon (`attendd`) that persists rules and
+enforces them.
 
 You (the agent) are the primary caller. The CLI returns JSON on stdout for
 every successful command and structured JSON errors on stderr with non-zero
@@ -28,6 +29,11 @@ is paused. This prevents:
 - Adding a rule when an existing one already covers the case.
 - Acting while paused (your rule will be saved but not enforced until resume).
 
+Status includes standalone `rules`, `focuses`, `active_focuses`, and
+`effective_rules`. Browser enforcement uses `effective_rules`, which means
+rules from active focuses are enforced without being copied into the
+standalone rule list.
+
 If `attend status` exits non-zero, the daemon is unreachable. Tell the user;
 do not retry-loop.
 
@@ -42,6 +48,43 @@ do not retry-loop.
 
 Decision rule when the user is ambiguous: **default to `friction --level intent`**.
 It surfaces the intent without trapping them behind a hard block.
+
+## Focuses
+
+Use a focus when the user wants a reusable mode such as "Writing",
+"Deep Work", or "No Slack". A focus is a named bundle of rule templates.
+Starting the focus makes its rules effective until stopped or until the
+requested duration ends.
+
+```bash
+attend focus create Writing
+attend focus add Writing block app:Slack
+attend focus add Writing friction reddit.com --level intent --cooldown 30m
+attend focus start Writing --for 90m
+attend focus stop Writing
+attend focus ls
+attend focus get Writing
+attend focus rm Writing
+```
+
+Scheduled focuses use recurring schedule JSON at creation time:
+
+```bash
+attend focus create Work \
+  --schedule-json '{"tz":"America/Los_Angeles","windows":[{"days":["mon","tue","wed","thu","fri"],"start":"09:00","end":"12:00"}]}'
+```
+
+`attend focus add` takes the same actions and target syntax as standalone
+rules:
+
+```bash
+attend focus add <focus> <block|friction|nudge|allow> <target>
+```
+
+The optional `AttendMenu` menu bar helper is only a glance-and-switch surface:
+it shows the active focus and time remaining, starts saved focuses for common
+durations, and stops active focuses. Create or edit focus rules through the
+CLI/API.
 
 ### Precedence
 

@@ -19,10 +19,18 @@ BIN_DIR="/usr/local/bin"
 STATE_DIR="/var/lib/attend"
 PLIST_PATH="/Library/LaunchDaemons/com.attend.attendd.plist"
 LOG_PATH="/var/log/attendd.log"
-USER_PLIST_PATH="${SUDO_USER:+/Users/${SUDO_USER}}/Library/LaunchAgents/com.attend.attendd.plist"
-USER_STORE_PATH="${SUDO_USER:+/Users/${SUDO_USER}}/.config/attend/rules.json"
 
-REAL_USER="${SUDO_USER:-$(whoami)}"
+REAL_USER="${SUDO_USER:-$(stat -f%Su /dev/console)}"
+if [[ -z "$REAL_USER" || "$REAL_USER" == "root" ]]; then
+    REAL_USER="$(whoami)"
+fi
+REAL_UID="$(id -u "$REAL_USER")"
+REAL_HOME="$(sudo -u "$REAL_USER" -H sh -c 'printf "%s" "$HOME"')"
+USER_PLIST_PATH="${REAL_HOME}/Library/LaunchAgents/com.attend.attendd.plist"
+WATCH_PLIST_PATH="${REAL_HOME}/Library/LaunchAgents/com.attend.attendwatch.plist"
+MENU_PLIST_PATH="${REAL_HOME}/Library/LaunchAgents/com.attend.attendmenu.plist"
+USER_STORE_PATH="${REAL_HOME}/.config/attend/rules.json"
+USER_LOG_DIR="${REAL_HOME}/.config/attend"
 
 # 1. Unload any pre-existing user LaunchAgent so the two don't fight over the
 #    same TCP port.
@@ -48,9 +56,15 @@ install -m 0755 "${TMPBUILD}/attend" "${BIN_DIR}/attend"
 echo "[attend] building AttendFriction"
 sudo -u "$REAL_USER" -H bash -c "cd '${DIR}/swift/AttendFriction' && ./build.sh"
 install -m 0755 "${DIR}/swift/AttendFriction/AttendFriction" "${BIN_DIR}/AttendFriction"
+echo "[attend] building AttendWatch"
+sudo -u "$REAL_USER" -H bash -c "cd '${DIR}/swift/AttendWatch' && ./build.sh"
+install -m 0755 "${DIR}/swift/AttendWatch/AttendWatch" "${BIN_DIR}/AttendWatch"
+echo "[attend] building AttendMenu"
+sudo -u "$REAL_USER" -H bash -c "cd '${DIR}/swift/AttendMenu' && ./build.sh"
+install -m 0755 "${DIR}/swift/AttendMenu/AttendMenu" "${BIN_DIR}/AttendMenu"
 
 rm -rf "$TMPBUILD"
-echo "[attend] installed -> ${BIN_DIR}/{attend,attendd,AttendFriction}"
+echo "[attend] installed -> ${BIN_DIR}/{attend,attendd,AttendFriction,AttendWatch,AttendMenu}"
 
 # 3. Set up state directory (root-owned, since the daemon runs as root).
 mkdir -p "$STATE_DIR"
@@ -78,11 +92,43 @@ launchctl bootout system "$PLIST_PATH" 2>/dev/null || true
 launchctl bootstrap system "$PLIST_PATH"
 launchctl kickstart -k system/com.attend.attendd 2>/dev/null || true
 
+# 7. Install the user-session activation watcher. The root LaunchDaemon cannot
+#    subscribe to per-user AppKit activation notifications from the system
+#    domain, so this companion runs as the console user's LaunchAgent.
+echo "[attend] writing ${WATCH_PLIST_PATH}"
+sudo -u "$REAL_USER" mkdir -p "${REAL_HOME}/Library/LaunchAgents" "$USER_LOG_DIR"
+sed \
+    -e "s#{{ATTENDWATCH_BIN}}#${BIN_DIR}/AttendWatch#g" \
+    -e "s#{{LOG_DIR}}#${USER_LOG_DIR}#g" \
+    "${DIR}/install/com.attend.attendwatch.plist.tmpl" > "$WATCH_PLIST_PATH"
+chown "$REAL_USER":staff "$WATCH_PLIST_PATH"
+chmod 0644 "$WATCH_PLIST_PATH"
+
+echo "[attend] (re)loading AttendWatch LaunchAgent for ${REAL_USER}"
+launchctl bootout "gui/${REAL_UID}" "$WATCH_PLIST_PATH" 2>/dev/null || true
+launchctl bootstrap "gui/${REAL_UID}" "$WATCH_PLIST_PATH"
+launchctl kickstart -k "gui/${REAL_UID}/com.attend.attendwatch" 2>/dev/null || true
+
+echo "[attend] writing ${MENU_PLIST_PATH}"
+sed \
+    -e "s#{{ATTENDMENU_BIN}}#${BIN_DIR}/AttendMenu#g" \
+    -e "s#{{LOG_DIR}}#${USER_LOG_DIR}#g" \
+    "${DIR}/install/com.attend.attendmenu.plist.tmpl" > "$MENU_PLIST_PATH"
+chown "$REAL_USER":staff "$MENU_PLIST_PATH"
+chmod 0644 "$MENU_PLIST_PATH"
+
+echo "[attend] (re)loading AttendMenu LaunchAgent for ${REAL_USER}"
+launchctl bootout "gui/${REAL_UID}" "$MENU_PLIST_PATH" 2>/dev/null || true
+launchctl bootstrap "gui/${REAL_UID}" "$MENU_PLIST_PATH"
+launchctl kickstart -k "gui/${REAL_UID}/com.attend.attendmenu" 2>/dev/null || true
+
 cat <<EOF
 
 attend installed as a system LaunchDaemon.
 
 binaries:   ${BIN_DIR}/attend, ${BIN_DIR}/attendd
+watcher:    ${BIN_DIR}/AttendWatch (${WATCH_PLIST_PATH})
+menu:       ${BIN_DIR}/AttendMenu (${MENU_PLIST_PATH})
 state:      ${STATE_DIR}/rules.json
 log:        ${LOG_PATH}
 plist:      ${PLIST_PATH}
@@ -92,8 +138,12 @@ Quick sanity check (no sudo needed for the CLI):
 
 To uninstall:
   sudo launchctl bootout system ${PLIST_PATH}
+  sudo launchctl bootout gui/${REAL_UID} ${WATCH_PLIST_PATH}
+  sudo launchctl bootout gui/${REAL_UID} ${MENU_PLIST_PATH}
   sudo rm ${PLIST_PATH}
+  sudo rm ${WATCH_PLIST_PATH}
+  sudo rm ${MENU_PLIST_PATH}
   sudo rm -rf ${STATE_DIR}
-  sudo rm ${BIN_DIR}/attend ${BIN_DIR}/attendd
+  sudo rm ${BIN_DIR}/attend ${BIN_DIR}/attendd ${BIN_DIR}/AttendFriction ${BIN_DIR}/AttendWatch ${BIN_DIR}/AttendMenu
 
 EOF

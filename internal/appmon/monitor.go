@@ -7,6 +7,7 @@ package appmon
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"os/user"
 	"strconv"
@@ -137,7 +138,7 @@ func (m *Monitor) frontmostApp() (string, error) {
 func (m *Monitor) shouldLaunch(ruleID string, now time.Time) bool {
 	interval := m.MinLaunchInterval
 	if interval == 0 {
-		interval = 30 * time.Second
+		interval = 2 * time.Second
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -206,9 +207,7 @@ func (l LaunchctlFrictionLauncher) Launch(req rules.FrictionAppRequest) error {
 	if err != nil {
 		return fmt.Errorf("resolve console user: %w", err)
 	}
-	args := []string{
-		"asuser", cu.UID,
-		"/usr/bin/sudo", "-u", cu.Name,
+	helperArgs := []string{
 		l.BinaryPath,
 		"--level", string(req.Friction.Level),
 		"--target", req.App,
@@ -216,15 +215,35 @@ func (l LaunchctlFrictionLauncher) Launch(req rules.FrictionAppRequest) error {
 		"--daemon-url", l.DaemonURL,
 	}
 	if req.Friction.TimerSeconds > 0 {
-		args = append(args, "--timer-seconds", strconv.Itoa(req.Friction.TimerSeconds))
+		helperArgs = append(helperArgs, "--timer-seconds", strconv.Itoa(req.Friction.TimerSeconds))
 	}
 	if req.Friction.Phrase != "" {
-		args = append(args, "--phrase", req.Friction.Phrase)
+		helperArgs = append(helperArgs, "--phrase", req.Friction.Phrase)
 	}
+
+	uid, err := strconv.Atoi(cu.UID)
+	if err != nil {
+		return fmt.Errorf("parse console uid: %w", err)
+	}
+	if os.Geteuid() == uid {
+		cmd := exec.Command(l.BinaryPath, helperArgs[1:]...)
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("launch friction helper: %w", err)
+		}
+		_ = cmd.Process.Release()
+		return nil
+	}
+
+	args := []string{
+		"asuser", cu.UID,
+		"/usr/bin/sudo", "-u", cu.Name,
+	}
+	args = append(args, helperArgs...)
 	cmd := exec.Command("launchctl", args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("launchctl asuser: %w (%s)", err, out)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("launchctl asuser: %w", err)
 	}
+	_ = cmd.Process.Release()
 	return nil
 }
 

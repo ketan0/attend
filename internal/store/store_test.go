@@ -245,6 +245,64 @@ func TestStoreInjectionsChangeHook(t *testing.T) {
 	}
 }
 
+func sampleFocus(id string) rules.Focus {
+	return rules.Focus{
+		ID:        id,
+		Name:      "Focus " + id,
+		Rules:     []rules.Rule{sampleRule(id + "_rule")},
+		CreatedAt: time.Date(2026, 5, 17, 12, 0, 0, 0, time.UTC),
+		UpdatedAt: time.Date(2026, 5, 17, 12, 0, 0, 0, time.UTC),
+	}
+}
+
+func TestStoreFocusesCRUD(t *testing.T) {
+	s := tmpStore(t)
+	f := sampleFocus("f_1")
+	if err := s.PutFocus(f); err != nil {
+		t.Fatalf("PutFocus: %v", err)
+	}
+	got, ok := s.GetFocus("f_1")
+	if !ok {
+		t.Fatalf("expected focus")
+	}
+	if got.Name != f.Name || len(got.Rules) != 1 {
+		t.Errorf("focus mismatch: %+v", got)
+	}
+	list := s.ListFocuses()
+	if len(list) != 1 || list[0].ID != "f_1" {
+		t.Errorf("ListFocuses = %+v", list)
+	}
+	ok, err := s.DeleteFocus("f_1")
+	if err != nil || !ok {
+		t.Fatalf("DeleteFocus ok=%v err=%v", ok, err)
+	}
+	if _, ok := s.GetFocus("f_1"); ok {
+		t.Errorf("expected focus gone")
+	}
+}
+
+func TestStoreFocusesPersistAcrossOpens(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rules.json")
+
+	s1, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+	if err := s1.PutFocus(sampleFocus("f_1")); err != nil {
+		t.Fatalf("PutFocus: %v", err)
+	}
+
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	list := s2.ListFocuses()
+	if len(list) != 1 || list[0].ID != "f_1" {
+		t.Errorf("focuses after reopen = %+v", list)
+	}
+}
+
 func intStr(i int) string {
 	if i == 0 {
 		return "0"

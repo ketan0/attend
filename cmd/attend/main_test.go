@@ -177,6 +177,52 @@ func TestCLIStatusPauseResume(t *testing.T) {
 	}
 }
 
+func TestCLIFocusCreateAddStart(t *testing.T) {
+	dir := t.TempDir()
+	st, _ := store.Open(filepath.Join(dir, "rules.json"))
+	srv := server.New(st)
+	hs := httptest.NewServer(srv.Handler())
+	t.Cleanup(hs.Close)
+
+	run := func(args ...string) string {
+		t.Helper()
+		root := newRoot()
+		root.SetArgs(append([]string{"--url", hs.URL}, args...))
+		stdout := &bytes.Buffer{}
+		root.SetOut(stdout)
+		root.SetErr(&bytes.Buffer{})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("args=%v err=%v", args, err)
+		}
+		return stdout.String()
+	}
+
+	out := run("focus", "create", "Writing")
+	var f rules.Focus
+	if err := json.Unmarshal([]byte(out), &f); err != nil {
+		t.Fatalf("decode focus: %v", err)
+	}
+	if f.Name != "Writing" {
+		t.Fatalf("focus = %+v", f)
+	}
+	out = run("focus", "add", "Writing", "block", "app:Slack")
+	if err := json.Unmarshal([]byte(out), &f); err != nil {
+		t.Fatalf("decode focus after add: %v", err)
+	}
+	if len(f.Rules) != 1 || f.Rules[0].Target.Value != "Slack" {
+		t.Fatalf("focus rules = %+v", f.Rules)
+	}
+	run("focus", "start", "Writing", "--for", "30m")
+	out = run("status")
+	var status server.StatusResponse
+	if err := json.Unmarshal([]byte(out), &status); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if len(status.ActiveFocuses) != 1 || len(status.EffectiveRules) != 1 {
+		t.Errorf("status active focuses=%v effective=%+v", status.ActiveFocuses, status.EffectiveRules)
+	}
+}
+
 func TestCLIAllowCarveOutCoexistsWithBlock(t *testing.T) {
 	dir := t.TempDir()
 	st, _ := store.Open(filepath.Join(dir, "rules.json"))

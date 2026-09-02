@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/ketan0/attend/internal/appmon"
@@ -37,6 +38,7 @@ type Daemon struct {
 	mon    *appmon.Monitor
 	server *server.Server
 	httpd  *http.Server
+	enfMu  sync.Mutex
 	// poke wakes the run loop to re-enforce immediately. Buffered so the
 	// store's change hook never blocks; multiple pokes coalesce into one
 	// extra enforcement pass.
@@ -93,6 +95,7 @@ func New(cfg Config) (*Daemon, error) {
 		cfg: cfg, store: st, hosts: hm, mon: mon, server: srv, httpd: httpd,
 		poke: make(chan struct{}, 1),
 	}
+	srv.EnforceNow = d.enforce
 	st.SetChangeHook(d.notifyPoke)
 	return d, nil
 }
@@ -146,6 +149,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 // but do not stop the loop — a transient failure should not take the daemon
 // down.
 func (d *Daemon) enforce() {
+	d.enfMu.Lock()
+	defer d.enfMu.Unlock()
+
 	now := time.Now()
 	settings := d.store.Settings()
 	if settings.IsPaused(now) {
@@ -156,7 +162,8 @@ func (d *Daemon) enforce() {
 		return
 	}
 
-	plan := rules.ComputeSystemPlan(d.store.List(), now)
+	effectiveRules := rules.EffectiveRules(d.store.List(), d.store.ListFocuses(), now)
+	plan := rules.ComputeSystemPlan(effectiveRules, now)
 
 	if err := d.hosts.Apply(plan.Domains); err != nil {
 		d.cfg.Logger.Printf("hosts.Apply: %v", err)

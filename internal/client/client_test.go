@@ -128,6 +128,74 @@ func TestPauseStatus(t *testing.T) {
 	}
 }
 
+func TestEnforceNow(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "rules.json"))
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	srv := server.New(st)
+	called := 0
+	srv.EnforceNow = func() { called++ }
+	hs := httptest.NewServer(srv.Handler())
+	defer hs.Close()
+
+	c := New(hs.URL)
+	out, err := c.EnforceNow(context.Background())
+	if err != nil {
+		t.Fatalf("EnforceNow: %v", err)
+	}
+	if !out.Enforced {
+		t.Errorf("enforced = false")
+	}
+	if called != 1 {
+		t.Errorf("hook calls = %d, want 1", called)
+	}
+}
+
+func TestFocusRoundTrip(t *testing.T) {
+	c, stop := startBackend(t)
+	defer stop()
+
+	f, err := c.CreateFocus(context.Background(), server.CreateFocusRequest{Name: "Writing"})
+	if err != nil {
+		t.Fatalf("CreateFocus: %v", err)
+	}
+	if f.ID == "" {
+		t.Fatal("missing focus ID")
+	}
+	f, err = c.AddFocusRule(context.Background(), "Writing", server.AddFocusRuleRequest{
+		Action: rules.ActionBlock,
+		Target: rules.Target{Kind: rules.TargetApp, Value: "Slack"},
+	})
+	if err != nil {
+		t.Fatalf("AddFocusRule: %v", err)
+	}
+	if len(f.Rules) != 1 {
+		t.Fatalf("rules = %+v", f.Rules)
+	}
+	f, err = c.StartFocus(context.Background(), "Writing", server.StartFocusRequest{For: "30m"})
+	if err != nil {
+		t.Fatalf("StartFocus: %v", err)
+	}
+	if f.ActiveUntil == nil {
+		t.Fatalf("expected active_until")
+	}
+	got, err := c.GetFocus(context.Background(), "Writing")
+	if err != nil {
+		t.Fatalf("GetFocus: %v", err)
+	}
+	if got.ID != f.ID {
+		t.Errorf("focus ID = %q, want %q", got.ID, f.ID)
+	}
+	if _, err := c.StopFocus(context.Background(), "Writing"); err != nil {
+		t.Fatalf("StopFocus: %v", err)
+	}
+	if err := c.DeleteFocus(context.Background(), "Writing"); err != nil {
+		t.Fatalf("DeleteFocus: %v", err)
+	}
+}
+
 // IsAPIError is a small helper for callers (and these tests) that don't want to
 // import errors and reflect on the type. Promote later if more code wants it.
 func IsAPIError(err error, code string) bool {

@@ -188,6 +188,34 @@ func TestComputeSystemPlan_FrictionWithoutConfigSkipped(t *testing.T) {
 	}
 }
 
+func TestEffectiveRulesIncludesActiveFocusRules(t *testing.T) {
+	now := time.Date(2026, 6, 25, 10, 0, 0, 0, time.UTC)
+	until := now.Add(time.Hour)
+	standalone := mkBlock("r1", "domain", "twitter.com")
+	focusRule := mkBlock("f1/r2", "app", "Slack")
+	focuses := []Focus{
+		{
+			ID:          "f1",
+			Name:        "Writing",
+			Rules:       []Rule{focusRule},
+			ActiveUntil: &until,
+		},
+		{
+			ID:    "f2",
+			Name:  "Inactive",
+			Rules: []Rule{mkBlock("f2/r3", "app", "Discord")},
+		},
+	}
+	got := EffectiveRules([]Rule{standalone}, focuses, now)
+	if len(got) != 2 || got[0].ID != "r1" || got[1].ID != "f1/r2" {
+		t.Errorf("effective rules = %+v", got)
+	}
+	active := ActiveFocusIDs(focuses, now)
+	if !reflect.DeepEqual(active, []string{"f1"}) {
+		t.Errorf("active focus ids = %v", active)
+	}
+}
+
 func TestSystemBlocks_DedupsAndSorts(t *testing.T) {
 	now := time.Now()
 	rs := []Rule{

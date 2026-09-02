@@ -241,11 +241,21 @@ func appKitRect(fromCGWindowRect rect: CGRect) -> NSRect {
     )
 }
 
-func overlayRect(target: String) -> NSRect {
+func targetOverlayRect(target: String) -> NSRect? {
     if let rect = targetWindowRect(target: target) {
         return appKitRect(fromCGWindowRect: rect)
     }
+    return nil
+}
+
+func fallbackOverlayRect() -> NSRect {
     return NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 900, height: 700)
+}
+
+func quitTargetApp(_ target: String) {
+    NSWorkspace.shared.runningApplications
+        .filter { $0.localizedName == target }
+        .forEach { _ = $0.terminate() }
 }
 
 let cfg = FrictionConfig.parse(CommandLine.arguments)
@@ -257,16 +267,47 @@ app.delegate = delegate
 class AppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow!
     var frameTimer: Timer?
+    var startupRectAttempts = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let view = ChallengeView(cfg: cfg) { passed, intent in
-            reportResult(cfg, passed: passed, intent: intent)
+        let cancel = {
+            reportResult(cfg, passed: false, intent: nil)
+            quitTargetApp(cfg.target)
             NSApp.terminate(nil)
         }
+        let view = ChallengeView(cfg: cfg) { passed, intent in
+            reportResult(cfg, passed: passed, intent: intent)
+            if !passed {
+                quitTargetApp(cfg.target)
+            }
+            NSApp.terminate(nil)
+        }
+        showWhenTargetRectIsReady(view: view, cancel: cancel)
+    }
+
+    func showWhenTargetRectIsReady(view: ChallengeView, cancel: @escaping () -> Void) {
+        if let rect = targetOverlayRect(target: cfg.target) {
+            showWindow(view: view, cancel: cancel, initialRect: rect)
+            return
+        }
+        if startupRectAttempts < 10 {
+            startupRectAttempts += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                self.showWhenTargetRectIsReady(view: view, cancel: cancel)
+            }
+            return
+        }
+        showWindow(view: view, cancel: cancel, initialRect: fallbackOverlayRect())
+    }
+
+    func showWindow(view: ChallengeView, cancel: @escaping () -> Void, initialRect: NSRect) {
         window = OverlayWindow(
-            contentRect: overlayRect(target: cfg.target),
+            contentRect: initialRect,
             styleMask: [.borderless],
             backing: .buffered, defer: false)
+        if let overlayWindow = window as? OverlayWindow {
+            overlayWindow.onEscape = cancel
+        }
         window.level = .screenSaver
         window.isOpaque = true
         window.backgroundColor = .black
@@ -277,14 +318,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
 
         frameTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
-            self.window.setFrame(overlayRect(target: cfg.target), display: true)
+            if let rect = targetOverlayRect(target: cfg.target) {
+                self.window.setFrame(rect, display: true)
+            }
         }
     }
 }
 
 class OverlayWindow: NSWindow {
+    var onEscape: (() -> Void)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            onEscape?()
+            return
+        }
+        super.keyDown(with: event)
+    }
 }
 
 app.setActivationPolicy(.regular)

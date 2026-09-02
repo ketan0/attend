@@ -70,6 +70,7 @@ func newRoot() *cobra.Command {
 		newPauseCmd(apiClient),
 		newResumeCmd(apiClient),
 		newStatusCmd(apiClient),
+		newFocusCmd(apiClient),
 		newInjectCmd(apiClient),
 		newPageCmd(apiClient),
 	)
@@ -497,6 +498,228 @@ func newStatusCmd(c func() *client.Client) *cobra.Command {
 			return emit(cmd, s)
 		},
 	}
+}
+
+// --- focuses ----------------------------------------------------------------
+
+func newFocusCmd(c func() *client.Client) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "focus",
+		Short: "Manage named focus rule bundles.",
+	}
+	cmd.AddCommand(
+		newFocusCreateCmd(c),
+		newFocusListCmd(c),
+		newFocusGetCmd(c),
+		newFocusDeleteCmd(c),
+		newFocusAddCmd(c),
+		newFocusStartCmd(c),
+		newFocusStopCmd(c),
+	)
+	return cmd
+}
+
+func newFocusCreateCmd(c func() *client.Client) *cobra.Command {
+	var description, scheduleJSON, scheduleFile string
+	cmd := &cobra.Command{
+		Use:   "create <name>",
+		Short: "Create a named focus.",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			rec, err := recurringFromFlags(scheduleJSON, scheduleFile)
+			if err != nil {
+				return err
+			}
+			f, err := c().CreateFocus(context.Background(), server.CreateFocusRequest{
+				Name:        args[0],
+				Description: description,
+				Recurring:   rec,
+			})
+			if err != nil {
+				return err
+			}
+			return emit(cmd, f)
+		},
+	}
+	cmd.Flags().StringVar(&description, "description", "", "human note for this focus")
+	cmd.Flags().StringVar(&scheduleJSON, "schedule-json", "", "recurring schedule (JSON object)")
+	cmd.Flags().StringVar(&scheduleFile, "schedule-file", "", "recurring schedule file (JSON)")
+	return cmd
+}
+
+func newFocusListCmd(c func() *client.Client) *cobra.Command {
+	return &cobra.Command{
+		Use:     "ls",
+		Aliases: []string{"list"},
+		Short:   "List focuses.",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			fs, err := c().ListFocuses(context.Background())
+			if err != nil {
+				return err
+			}
+			return emit(cmd, fs)
+		},
+	}
+}
+
+func newFocusGetCmd(c func() *client.Client) *cobra.Command {
+	return &cobra.Command{
+		Use:   "get <focus>",
+		Short: "Get one focus by ID or exact name.",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			f, err := c().GetFocus(context.Background(), args[0])
+			if err != nil {
+				return err
+			}
+			return emit(cmd, f)
+		},
+	}
+}
+
+func newFocusDeleteCmd(c func() *client.Client) *cobra.Command {
+	return &cobra.Command{
+		Use:     "rm <focus>",
+		Aliases: []string{"delete"},
+		Short:   "Delete a focus by ID or exact name.",
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := c().DeleteFocus(context.Background(), args[0]); err != nil {
+				return err
+			}
+			return emit(cmd, map[string]any{"deleted": true, "id": args[0]})
+		},
+	}
+}
+
+func newFocusAddCmd(c func() *client.Client) *cobra.Command {
+	var level, cooldown, phrase, message string
+	var timer int
+	var replace bool
+	cmd := &cobra.Command{
+		Use:   "add <focus> <block|friction|nudge|allow> <target>",
+		Short: "Add a rule template to a focus.",
+		Args:  cobra.ExactArgs(3),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			action := rules.Action(args[1])
+			if !action.Valid() {
+				return fmt.Errorf("invalid action %q", args[1])
+			}
+			tgt, err := parseTarget(args[2])
+			if err != nil {
+				return err
+			}
+			req := server.AddFocusRuleRequest{
+				Action:  action,
+				Target:  tgt,
+				Message: message,
+				Replace: replace,
+			}
+			if action == rules.ActionFriction {
+				fc := &rules.FrictionConfig{
+					Level:        rules.FrictionLevel(level),
+					TimerSeconds: timer,
+					Phrase:       phrase,
+				}
+				if cooldown != "" {
+					d, err := time.ParseDuration(cooldown)
+					if err != nil {
+						return fmt.Errorf("--cooldown: %w", err)
+					}
+					fc.Cooldown = rules.Duration(d)
+				}
+				req.Friction = fc
+			}
+			if action == rules.ActionNudge && strings.TrimSpace(message) == "" {
+				return errors.New("--message is required for nudge")
+			}
+			f, err := c().AddFocusRule(context.Background(), args[0], req)
+			if err != nil {
+				return err
+			}
+			return emit(cmd, f)
+		},
+	}
+	cmd.Flags().StringVar(&level, "level", "intent", "friction level: timer|intent|phrase|math|breath")
+	cmd.Flags().StringVar(&cooldown, "cooldown", "5m", "after a passed challenge, target stays unlocked this long")
+	cmd.Flags().StringVar(&phrase, "phrase", "", "for level=phrase: the phrase the user must type")
+	cmd.Flags().IntVar(&timer, "timer-seconds", 0, "for level=timer or level=breath: countdown in seconds")
+	cmd.Flags().StringVar(&message, "message", "", "notification message for nudge")
+	cmd.Flags().BoolVar(&replace, "replace", false, "overwrite an existing focus rule on the same target")
+	return cmd
+}
+
+func newFocusStartCmd(c func() *client.Client) *cobra.Command {
+	var forStr, untilStr string
+	cmd := &cobra.Command{
+		Use:   "start <focus>",
+		Short: "Activate a focus manually.",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			req := server.StartFocusRequest{}
+			if forStr != "" && untilStr != "" {
+				return errors.New("specify at most one of --for/--until")
+			}
+			if forStr != "" {
+				req.For = forStr
+			}
+			if untilStr != "" {
+				t, err := time.Parse(time.RFC3339, untilStr)
+				if err != nil {
+					return fmt.Errorf("--until: %w", err)
+				}
+				req.Until = &t
+			}
+			f, err := c().StartFocus(context.Background(), args[0], req)
+			if err != nil {
+				return err
+			}
+			return emit(cmd, f)
+		},
+	}
+	cmd.Flags().StringVar(&forStr, "for", "", "activate for this duration (e.g. 90m)")
+	cmd.Flags().StringVar(&untilStr, "until", "", "activate until this RFC3339 timestamp")
+	return cmd
+}
+
+func newFocusStopCmd(c func() *client.Client) *cobra.Command {
+	return &cobra.Command{
+		Use:   "stop <focus>",
+		Short: "Clear a focus's manual activation.",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			f, err := c().StopFocus(context.Background(), args[0])
+			if err != nil {
+				return err
+			}
+			return emit(cmd, f)
+		},
+	}
+}
+
+func recurringFromFlags(scheduleJSON, scheduleFile string) (*rules.RecurringSchedule, error) {
+	if scheduleJSON != "" && scheduleFile != "" {
+		return nil, errors.New("specify at most one of --schedule-json/--schedule-file")
+	}
+	if scheduleJSON == "" && scheduleFile == "" {
+		return nil, nil
+	}
+	raw := []byte(scheduleJSON)
+	if scheduleFile != "" {
+		b, err := os.ReadFile(scheduleFile)
+		if err != nil {
+			return nil, fmt.Errorf("--schedule-file: %w", err)
+		}
+		raw = b
+	}
+	var rec rules.RecurringSchedule
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		if scheduleFile != "" {
+			return nil, fmt.Errorf("--schedule-file: %w", err)
+		}
+		return nil, fmt.Errorf("--schedule-json: %w", err)
+	}
+	return &rec, nil
 }
 
 // guard against unused-import error if we drop http use in future iterations.

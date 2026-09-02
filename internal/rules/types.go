@@ -149,6 +149,52 @@ type Settings struct {
 	Cooldowns map[string]time.Time `json:"cooldowns,omitempty"`
 }
 
+// Focus is a named bundle of rules that can be started manually or activated
+// by a recurring schedule. Focus rules are templates; the daemon expands
+// rules from active focuses into the normal rule stream before enforcement.
+type Focus struct {
+	ID          string     `json:"id"`
+	Name        string     `json:"name"`
+	Description string     `json:"description,omitempty"`
+	Rules       []Rule     `json:"rules"`
+	Schedule    *Schedule  `json:"schedule,omitempty"`
+	ActiveUntil *time.Time `json:"active_until,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+}
+
+// IsActive reports whether this focus contributes its rules at time t.
+func (f Focus) IsActive(t time.Time) bool {
+	if f.ActiveUntil != nil && t.Before(*f.ActiveUntil) {
+		return true
+	}
+	return f.Schedule != nil && f.Schedule.IsActive(t)
+}
+
+// Validate returns nil if the focus and its rule templates are well-formed.
+func (f *Focus) Validate() error {
+	if strings.TrimSpace(f.ID) == "" {
+		return fmt.Errorf("focus id is required")
+	}
+	if strings.TrimSpace(f.Name) == "" {
+		return fmt.Errorf("focus name is required")
+	}
+	if f.Schedule != nil {
+		if err := f.Schedule.Validate(); err != nil {
+			return fmt.Errorf("focus schedule: %w", err)
+		}
+	}
+	for i := range f.Rules {
+		if err := f.Rules[i].Validate(); err != nil {
+			return fmt.Errorf("focus rule[%d]: %w", i, err)
+		}
+		if f.Rules[i].Schedule.Kind != ScheduleAlways {
+			return fmt.Errorf("focus rule[%d]: schedule must be always; focus owns scheduling", i)
+		}
+	}
+	return nil
+}
+
 // IsPaused reports whether settings says we're currently paused at time t.
 func (s Settings) IsPaused(t time.Time) bool {
 	return s.PausedUntil != nil && t.Before(*s.PausedUntil)

@@ -28,6 +28,7 @@ func newTestServer(t *testing.T) (*Server, *httptest.Server) {
 
 	idCounter := 0
 	injCounter := 0
+	focusCounter := 0
 	srv := &Server{
 		Store: st,
 		Now:   func() time.Time { return fixedTime },
@@ -38,6 +39,10 @@ func newTestServer(t *testing.T) (*Server, *httptest.Server) {
 		NewInjectionID: func() string {
 			injCounter++
 			return "inj_test" + string(rune('0'+injCounter))
+		},
+		NewFocusID: func() string {
+			focusCounter++
+			return "f_test" + string(rune('0'+focusCounter))
 		},
 		PageJobs: jobs.New(4),
 	}
@@ -107,6 +112,27 @@ func TestCreateAndGetRule(t *testing.T) {
 	_ = json.Unmarshal(raw, &got)
 	if got.ID != created.ID {
 		t.Errorf("ID = %q, want %q", got.ID, created.ID)
+	}
+}
+
+func TestEnforceEndpointCallsHook(t *testing.T) {
+	srv, hs := newTestServer(t)
+	called := 0
+	srv.EnforceNow = func() { called++ }
+
+	resp, raw := doJSON(t, "POST", hs.URL+"/v1/enforce", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, raw)
+	}
+	var out EnforceResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !out.Enforced {
+		t.Errorf("enforced = false")
+	}
+	if called != 1 {
+		t.Errorf("hook calls = %d, want 1", called)
 	}
 }
 
@@ -361,6 +387,76 @@ func TestPauseAndResume(t *testing.T) {
 	_ = json.Unmarshal(raw, &post)
 	if post.Paused {
 		t.Errorf("expected not paused after resume")
+	}
+}
+
+func TestFocusLifecycleAndStatusEffectiveRules(t *testing.T) {
+	_, hs := newTestServer(t)
+
+	resp, raw := doJSON(t, "POST", hs.URL+"/v1/focuses", CreateFocusRequest{
+		Name: "Writing",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create focus: %d body=%s", resp.StatusCode, raw)
+	}
+	var f rules.Focus
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatalf("decode focus: %v", err)
+	}
+	if f.ID == "" || f.Name != "Writing" {
+		t.Fatalf("focus = %+v", f)
+	}
+
+	resp, raw = doJSON(t, "POST", hs.URL+"/v1/focuses/Writing/rules", AddFocusRuleRequest{
+		Action: rules.ActionBlock,
+		Target: rules.Target{Kind: rules.TargetApp, Value: "Slack"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("add focus rule: %d body=%s", resp.StatusCode, raw)
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatalf("decode focus after rule: %v", err)
+	}
+	if len(f.Rules) != 1 || f.Rules[0].Target.Value != "Slack" {
+		t.Fatalf("focus rules = %+v", f.Rules)
+	}
+
+	resp, raw = doJSON(t, "POST", hs.URL+"/v1/focuses/Writing/start", StartFocusRequest{For: "90m"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("start focus: %d body=%s", resp.StatusCode, raw)
+	}
+
+	resp, raw = doJSON(t, "GET", hs.URL+"/v1/status", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status: %d body=%s", resp.StatusCode, raw)
+	}
+	var status StatusResponse
+	if err := json.Unmarshal(raw, &status); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if len(status.ActiveFocuses) != 1 || status.ActiveFocuses[0] != f.ID {
+		t.Errorf("active focuses = %v, want [%s]", status.ActiveFocuses, f.ID)
+	}
+	if len(status.EffectiveRules) != 1 || status.EffectiveRules[0].Target.Value != "Slack" {
+		t.Errorf("effective rules = %+v", status.EffectiveRules)
+	}
+	if len(status.ActiveNow) != 1 || status.ActiveNow[0] != f.Rules[0].ID {
+		t.Errorf("active now = %v, want focus rule ID %s", status.ActiveNow, f.Rules[0].ID)
+	}
+
+	resp, raw = doJSON(t, "POST", hs.URL+"/v1/focuses/Writing/stop", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stop focus: %d body=%s", resp.StatusCode, raw)
+	}
+	resp, raw = doJSON(t, "GET", hs.URL+"/v1/status", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status after stop: %d body=%s", resp.StatusCode, raw)
+	}
+	if err := json.Unmarshal(raw, &status); err != nil {
+		t.Fatalf("decode status after stop: %v", err)
+	}
+	if len(status.ActiveFocuses) != 0 || len(status.EffectiveRules) != 0 {
+		t.Errorf("after stop active=%v effective=%+v", status.ActiveFocuses, status.EffectiveRules)
 	}
 }
 

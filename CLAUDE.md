@@ -20,17 +20,17 @@ internal/
                   a rule list into "what to enforce now," and the
                   PickEffective helper for in-browser precedence.
                   No I/O, no time.Now (clocks injected). High coverage.
-  store/          JSON-backed rule store with atomic writes and an
-                  optional change hook. Tests use t.TempDir.
+  store/          JSON-backed rule/focus/injection store with atomic writes
+                  and an optional change hook. Tests use t.TempDir.
   server/         HTTP API. New(store) returns a *Server; Handler() gives
                   you an http.Handler. Tests via httptest.
   client/         Go SDK over the HTTP API. Used by the CLI and tests.
   hosts/          /etc/hosts editor. Maintains a marker-delimited
                   attend-managed block; never touches user content.
                   FS interface so tests use an in-memory fake.
-  appmon/         macOS app polling and quit. Lister/Quitter interfaces
-                  with osascript-backed implementations and FakeLister/
-                  FakeQuitter for tests.
+  appmon/         macOS app polling, quit, and friction launch. Lister/
+                  Quitter/FrictionLauncher interfaces with osascript-backed
+                  implementations and fakes for tests.
   daemon/         Wires it all together. Run() blocks; enforce() is the
                   per-tick (and per-poke) reconciler.
 
@@ -44,8 +44,16 @@ extension/        Chromium MV3 extension. background.js polls
                   webNavigation.onCommitted dispatcher.
 
 swift/AttendFriction/   Minimal SwiftUI native friction screen. Single
-                        main.swift compiled with build.sh. Not yet
-                        wired to the daemon.
+                        main.swift compiled with build.sh.
+
+swift/AttendWatch/      Per-user AppKit activation watcher. Posts
+                        /v1/enforce to attendd when the frontmost app
+                        changes so app friction does not wait for the
+                        daemon's periodic tick.
+
+swift/AttendMenu/       Per-user AppKit menu bar helper. Polls /v1/status,
+                        displays the active focus/time remaining, and calls
+                        focus start/stop endpoints.
 
 install/          install.sh (user LaunchAgent) and install-system.sh
                   (root LaunchDaemon). Plist templates beside them.
@@ -62,6 +70,9 @@ install/          install.sh (user LaunchAgent) and install-system.sh
 - **JSON contract is load-bearing**. Agents parse the CLI's stdout and
   the daemon's HTTP responses. Don't change field names or add optional
   fields without updating SKILL.md and the CLI tests.
+- **Focuses are rule templates**. Active focuses expand into
+  `effective_rules`; don't copy focus rules into the standalone `rules`
+  list just to enforce them.
 - **Errors are structured**. `apiError{code, message}` on the wire,
   `client.APIError` in Go. The CLI maps status to exit codes (1 user,
   2 system).
@@ -78,6 +89,8 @@ go build ./...                              # everything
 go test ./... -race                         # all Go tests with race detector
 node --test extension/match.test.js         # extension matcher tests
 swift/AttendFriction/build.sh               # native friction app
+swift/AttendWatch/build.sh                  # app activation watcher
+swift/AttendMenu/build.sh                   # menu bar helper
 ```
 
 ## Install
@@ -116,11 +129,20 @@ sudo install -m 0755 /tmp/attend-new /usr/local/bin/attend
 # Swift friction app:
 swift/AttendFriction/build.sh
 # Output: swift/AttendFriction/AttendFriction
+
+# Swift activation watcher:
+swift/AttendWatch/build.sh
+# Output: swift/AttendWatch/AttendWatch
+
+# Swift menu bar helper:
+swift/AttendMenu/build.sh
+# Output: swift/AttendMenu/AttendMenu
 ```
 
 After kickstart, the daemon enforces immediately. Rule changes via the API
 are picked up within ~30ms thanks to the store change hook → daemon poke
-channel; the 5-second tick is just a safety net.
+channel, and app activations are picked up by AttendWatch via /v1/enforce;
+the 5-second tick is just a safety net.
 
 ## Adding things
 
@@ -131,6 +153,7 @@ new feature, and the CLI/extension need to support it.
 |---|---|
 | A new action | `rules/types.go` (const + Valid + Validate), `cmd/attend/main.go` (new sub-command + tests), `extension/content.js` (precedence + render), `SKILL.md` (Actions table + examples). |
 | A new target kind | `rules/types.go` (TargetKind + Valid + Canonical), `internal/hosts` or `appmon` (whichever enforces), `extension/match.js` `targetMatches`, `cmd/attend/main.go` `parseTarget`. |
+| A new focus field | `rules/types.go` (`Focus`), `internal/store`, `internal/server/api.go`, `internal/client/client.go`, `cmd/attend/main.go`, `SKILL.md`. |
 | A new friction level | `rules/types.go` (FrictionLevel const + Valid), `swift/AttendFriction/main.swift` (render view), `extension/content.js` (renderXxx function), SKILL.md. |
 | A new schedule mode | `rules/types.go` (ScheduleKind + Validate), `rules/schedule.go` (IsActive case), `cmd/attend/main.go` flag wiring, SKILL.md. |
 | A new injection field | `rules/injection.go` (struct + Validate), `internal/server/api.go` (`CreateInjectionRequest` + handler), `internal/client/client.go`, `cmd/attend/inject.go` (flag + tests), `extension/background.js` (`reconcileUserScripts` mapping or webNav dispatcher), SKILL.md. |

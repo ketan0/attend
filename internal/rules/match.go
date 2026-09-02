@@ -26,6 +26,44 @@ type SystemPlan struct {
 	FrictionApps []FrictionAppRequest
 }
 
+// ActiveFocusIDs returns the IDs of focuses active at now, sorted by focus
+// creation order as provided by the caller.
+func ActiveFocusIDs(focuses []Focus, now time.Time) []string {
+	out := make([]string, 0, len(focuses))
+	for _, f := range focuses {
+		if f.IsActive(now) {
+			out = append(out, f.ID)
+		}
+	}
+	return out
+}
+
+// ExpandFocusRules returns the rule templates from focuses active at now.
+// Returned rules are copies and can be fed directly to ComputeSystemPlan or
+// browser matching alongside standalone rules.
+func ExpandFocusRules(focuses []Focus, now time.Time) []Rule {
+	var out []Rule
+	for _, f := range focuses {
+		if !f.IsActive(now) {
+			continue
+		}
+		for _, r := range f.Rules {
+			cp := r
+			cp.Schedule = Schedule{Kind: ScheduleAlways}
+			out = append(out, cp)
+		}
+	}
+	return out
+}
+
+// EffectiveRules combines standalone rules with active focus rule templates.
+func EffectiveRules(rs []Rule, focuses []Focus, now time.Time) []Rule {
+	out := make([]Rule, 0, len(rs))
+	out = append(out, rs...)
+	out = append(out, ExpandFocusRules(focuses, now)...)
+	return out
+}
+
 // ComputeSystemPlan walks the rule list and produces the plan the daemon
 // should enforce right now. Allow rules suppress block/friction rules with
 // the same canonical target; path-allow rules under a domain block drop the

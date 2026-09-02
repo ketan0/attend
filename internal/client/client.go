@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/ketan0/attend/internal/jobs"
@@ -143,6 +144,53 @@ func (c *Client) Pause(ctx context.Context, req server.PauseRequest) (rules.Sett
 func (c *Client) Resume(ctx context.Context) (rules.Settings, error) {
 	var out rules.Settings
 	return out, c.doJSON(ctx, "POST", "/v1/resume", nil, &out)
+}
+
+// EnforceNow asks attendd to run one enforcement pass immediately.
+func (c *Client) EnforceNow(ctx context.Context) (server.EnforceResponse, error) {
+	var out server.EnforceResponse
+	return out, c.doJSON(ctx, "POST", "/v1/enforce", nil, &out)
+}
+
+// ListFocuses fetches all focus bundles.
+func (c *Client) ListFocuses(ctx context.Context) ([]rules.Focus, error) {
+	var out []rules.Focus
+	return out, c.doJSON(ctx, "GET", "/v1/focuses", nil, &out)
+}
+
+// CreateFocus creates a named focus bundle.
+func (c *Client) CreateFocus(ctx context.Context, req server.CreateFocusRequest) (rules.Focus, error) {
+	var out rules.Focus
+	return out, c.doJSON(ctx, "POST", "/v1/focuses", req, &out)
+}
+
+// GetFocus fetches a focus by ID or exact name.
+func (c *Client) GetFocus(ctx context.Context, ref string) (rules.Focus, error) {
+	var out rules.Focus
+	return out, c.doJSON(ctx, "GET", "/v1/focuses/"+url.PathEscape(ref), nil, &out)
+}
+
+// DeleteFocus deletes a focus by ID or exact name.
+func (c *Client) DeleteFocus(ctx context.Context, ref string) error {
+	return c.doJSON(ctx, "DELETE", "/v1/focuses/"+url.PathEscape(ref), nil, nil)
+}
+
+// AddFocusRule appends or replaces a rule template inside a focus.
+func (c *Client) AddFocusRule(ctx context.Context, ref string, req server.AddFocusRuleRequest) (rules.Focus, error) {
+	var out rules.Focus
+	return out, c.doJSON(ctx, "POST", "/v1/focuses/"+url.PathEscape(ref)+"/rules", req, &out)
+}
+
+// StartFocus activates a focus manually.
+func (c *Client) StartFocus(ctx context.Context, ref string, req server.StartFocusRequest) (rules.Focus, error) {
+	var out rules.Focus
+	return out, c.doJSON(ctx, "POST", "/v1/focuses/"+url.PathEscape(ref)+"/start", req, &out)
+}
+
+// StopFocus clears a focus's manual activation.
+func (c *Client) StopFocus(ctx context.Context, ref string) (rules.Focus, error) {
+	var out rules.Focus
+	return out, c.doJSON(ctx, "POST", "/v1/focuses/"+url.PathEscape(ref)+"/stop", nil, &out)
 }
 
 // ListInjections fetches all persistent page injections.

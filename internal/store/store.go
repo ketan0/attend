@@ -28,6 +28,11 @@ type Store interface {
 	GetInjection(id string) (rules.Injection, bool)
 	PutInjection(i rules.Injection) error
 	DeleteInjection(id string) (bool, error)
+
+	ListFocuses() []rules.Focus
+	GetFocus(id string) (rules.Focus, bool)
+	PutFocus(f rules.Focus) error
+	DeleteFocus(id string) (bool, error)
 }
 
 // FileStore stores rules as a single JSON document on disk. All public
@@ -37,6 +42,7 @@ type FileStore struct {
 	mu       sync.RWMutex
 	rs       map[string]rules.Rule
 	injs     map[string]rules.Injection
+	focuses  map[string]rules.Focus
 	settings rules.Settings
 	// onChange, if set, is called (non-blocking) after every successful
 	// write so the daemon can re-enforce promptly.
@@ -58,9 +64,10 @@ func Open(path string) (*FileStore, error) {
 		return nil, fmt.Errorf("mkdir parent: %w", err)
 	}
 	s := &FileStore{
-		path: path,
-		rs:   map[string]rules.Rule{},
-		injs: map[string]rules.Injection{},
+		path:    path,
+		rs:      map[string]rules.Rule{},
+		injs:    map[string]rules.Injection{},
+		focuses: map[string]rules.Focus{},
 	}
 
 	b, err := os.ReadFile(path)
@@ -83,6 +90,9 @@ func Open(path string) (*FileStore, error) {
 	}
 	for _, i := range doc.Injections {
 		s.injs[i.ID] = i
+	}
+	for _, f := range doc.Focuses {
+		s.focuses[f.ID] = f
 	}
 	s.settings = doc.Settings
 	return s, nil
@@ -186,6 +196,54 @@ func (s *FileStore) DeleteInjection(id string) (bool, error) {
 	return true, s.flushLocked()
 }
 
+// ListFocuses returns focuses in stable order (by created_at asc, then ID).
+func (s *FileStore) ListFocuses() []rules.Focus {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]rules.Focus, 0, len(s.focuses))
+	for _, f := range s.focuses {
+		out = append(out, f)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// GetFocus returns the focus with id, or false if not present.
+func (s *FileStore) GetFocus(id string) (rules.Focus, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	f, ok := s.focuses[id]
+	return f, ok
+}
+
+// PutFocus inserts or replaces the focus with id == f.ID.
+func (s *FileStore) PutFocus(f rules.Focus) error {
+	if f.ID == "" {
+		return fmt.Errorf("focus id is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.focuses[f.ID] = f
+	return s.flushLocked()
+}
+
+// DeleteFocus removes the focus and persists. Returns false if it did not
+// exist.
+func (s *FileStore) DeleteFocus(id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.focuses[id]; !ok {
+		return false, nil
+	}
+	delete(s.focuses, id)
+	return true, s.flushLocked()
+}
+
 // Settings returns a snapshot of daemon settings.
 func (s *FileStore) Settings() rules.Settings {
 	s.mu.RLock()
@@ -207,6 +265,7 @@ type fileDoc struct {
 	Settings   rules.Settings    `json:"settings"`
 	Rules      []rules.Rule      `json:"rules"`
 	Injections []rules.Injection `json:"injections,omitempty"`
+	Focuses    []rules.Focus     `json:"focuses,omitempty"`
 }
 
 // notifyChangeLocked schedules onChange asynchronously. Caller must hold the
@@ -227,6 +286,7 @@ func (s *FileStore) flushLocked() error {
 		Settings:   s.settings,
 		Rules:      make([]rules.Rule, 0, len(s.rs)),
 		Injections: make([]rules.Injection, 0, len(s.injs)),
+		Focuses:    make([]rules.Focus, 0, len(s.focuses)),
 	}
 	for _, r := range s.rs {
 		doc.Rules = append(doc.Rules, r)
@@ -236,6 +296,10 @@ func (s *FileStore) flushLocked() error {
 		doc.Injections = append(doc.Injections, i)
 	}
 	sort.Slice(doc.Injections, func(i, j int) bool { return doc.Injections[i].ID < doc.Injections[j].ID })
+	for _, f := range s.focuses {
+		doc.Focuses = append(doc.Focuses, f)
+	}
+	sort.Slice(doc.Focuses, func(i, j int) bool { return doc.Focuses[i].ID < doc.Focuses[j].ID })
 
 	b, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
