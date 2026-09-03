@@ -68,7 +68,7 @@ func newPageCmd(c func() *client.Client) *cobra.Command {
 		Use:   "page",
 		Short: "Inspect and act on live browser tabs (ephemeral RPC into the extension).",
 		Long: `Ephemeral page RPC: list tabs, dump the HTML of a tab to a temp file,
-run a one-shot JavaScript expression in a tab, open or navigate tabs, scroll, and close tabs.
+run a one-shot JavaScript expression in a tab, open or navigate tabs, scroll, focus, and close tabs.
 
 These commands block on the daemon → extension round-trip and time out
 (default 30s) if the extension isn't reachable. Selector flags
@@ -82,6 +82,8 @@ default is --active (the focused tab in the focused window).`,
 		newPageOpenCmd(c),
 		newPageCloseCmd(c),
 		newPageScrollCmd(c),
+		newPageFocusCmd(c),
+		newPageUnfocusCmd(c),
 	)
 	return cmd
 }
@@ -283,6 +285,7 @@ func newPageOpenCmd(c func() *client.Client) *cobra.Command {
 		tabID      int
 		background bool
 		asWindow   bool
+		focus      bool
 		timeout    string
 	)
 	cmd := &cobra.Command{
@@ -291,6 +294,7 @@ func newPageOpenCmd(c func() *client.Client) *cobra.Command {
 		Long: `Opens URL in a new tab (chrome.tabs.create, active:false when --background)
 or in a new unfocused window (when --window), or navigates an existing tab
 (chrome.tabs.update) when --tab-id is given.
+When --focus is set, brings the window and tab to the front after loading.
 Waits until the tab load status is "complete" (chrome.tabs.onUpdated), then
 prints JSON {"tab_id":N,"window_id":W,"url":"...","title":"..."} on stdout.
 Exit non-zero with a message on stderr on failure.`,
@@ -313,6 +317,9 @@ Exit non-zero with a message on stderr on failure.`,
 			} else if background {
 				payload["background"] = true
 			}
+			if focus {
+				payload["focus"] = true
+			}
 			value, err := submitPageJob(c(), "tabs.open", payload, timeout)
 			if err != nil {
 				return err
@@ -328,6 +335,7 @@ Exit non-zero with a message on stderr on failure.`,
 	cmd.Flags().IntVar(&tabID, "tab-id", 0, "target an existing tab id instead of opening a new tab")
 	cmd.Flags().BoolVar(&background, "background", false, "open tab in background (active: false)")
 	cmd.Flags().BoolVar(&asWindow, "window", false, "open page in a new unfocused window")
+	cmd.Flags().BoolVar(&focus, "focus", false, "bring window and tab to front after load completes")
 	cmd.Flags().StringVar(&timeout, "timeout", "30s", "fail if the extension doesn't respond within this duration")
 	_ = cmd.MarkFlagRequired("url")
 	return cmd
@@ -423,6 +431,86 @@ in the page's MAIN world, and prints JSON {"tab_id":N,"scroll_y":Y,"scroll_heigh
 	cmd.Flags().IntVar(&tabID, "tab-id", 0, "tab id to scroll (see attend page tabs)")
 	cmd.Flags().IntVar(&by, "by", 1200, "number of pixels to scroll by (default 1200)")
 	cmd.Flags().BoolVar(&toBottom, "to-bottom", false, "scroll directly to document bottom")
+	cmd.Flags().StringVar(&timeout, "timeout", "30s", "fail if the extension doesn't respond within this duration")
+	_ = cmd.MarkFlagRequired("tab-id")
+	return cmd
+}
+
+// --- page focus -------------------------------------------------------------
+
+type pageFocusResult struct {
+	TabID    int  `json:"tab_id"`
+	WindowID int  `json:"window_id"`
+	Focused  bool `json:"focused"`
+}
+
+func newPageFocusCmd(c func() *client.Client) *cobra.Command {
+	var (
+		tabID   int
+		timeout string
+	)
+	cmd := &cobra.Command{
+		Use:   "focus",
+		Short: "Bring a tab and its enclosing window to the front.",
+		Long: `Brings the window enclosing tab --tab-id to the front via chrome.windows.update
+with {focused: true, drawAttention: false} and activates the tab via chrome.tabs.update.
+Prints JSON {"tab_id":N,"window_id":W,"focused":true} on stdout.`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if tabID <= 0 {
+				return errors.New("--tab-id is required")
+			}
+			payload := map[string]any{
+				"tab_id": tabID,
+			}
+			value, err := submitPageJob(c(), "window.focus", payload, timeout)
+			if err != nil {
+				return err
+			}
+			var out pageFocusResult
+			if err := json.Unmarshal(value, &out); err != nil {
+				return fmt.Errorf("decode focus result: %w", err)
+			}
+			return emit(cmd, out)
+		},
+	}
+	cmd.Flags().IntVar(&tabID, "tab-id", 0, "tab id to focus (see attend page tabs)")
+	cmd.Flags().StringVar(&timeout, "timeout", "30s", "fail if the extension doesn't respond within this duration")
+	_ = cmd.MarkFlagRequired("tab-id")
+	return cmd
+}
+
+// --- page unfocus -----------------------------------------------------------
+
+func newPageUnfocusCmd(c func() *client.Client) *cobra.Command {
+	var (
+		tabID   int
+		timeout string
+	)
+	cmd := &cobra.Command{
+		Use:   "unfocus",
+		Short: "Unfocus the window enclosing a tab.",
+		Long: `Calls chrome.windows.update with {focused: false} on the window enclosing
+tab --tab-id without minimizing. Note: on macOS, this may be a no-op if no other
+window claims focus. Prints JSON {"tab_id":N,"window_id":W,"focused":false} on stdout.`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if tabID <= 0 {
+				return errors.New("--tab-id is required")
+			}
+			payload := map[string]any{
+				"tab_id": tabID,
+			}
+			value, err := submitPageJob(c(), "window.unfocus", payload, timeout)
+			if err != nil {
+				return err
+			}
+			var out pageFocusResult
+			if err := json.Unmarshal(value, &out); err != nil {
+				return fmt.Errorf("decode unfocus result: %w", err)
+			}
+			return emit(cmd, out)
+		},
+	}
+	cmd.Flags().IntVar(&tabID, "tab-id", 0, "tab id whose window to unfocus (see attend page tabs)")
 	cmd.Flags().StringVar(&timeout, "timeout", "30s", "fail if the extension doesn't respond within this duration")
 	_ = cmd.MarkFlagRequired("tab-id")
 	return cmd

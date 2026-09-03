@@ -107,6 +107,15 @@ attend page open --url https://example.com --background
 # Open in a new unfocused window (for pages requiring visibility, e.g. tweet details)
 attend page open --url https://example.com --window
 
+# Open in a new window, bringing it to front after load completes
+attend page open --url https://example.com --window --focus
+
+# Bring an existing tab and its window to front
+attend page focus --tab-id 42
+
+# Unfocus the window enclosing a tab (macOS may treat as no-op if no other window claims focus)
+attend page unfocus --tab-id 42
+
 # Navigate an existing tab
 attend page open --url https://example.com --tab-id 42
 

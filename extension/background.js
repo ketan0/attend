@@ -204,6 +204,10 @@ async function runPageJob(job) {
       return await jobTabsOpen(job.payload || {});
     case "tabs.close":
       return await jobTabsClose(job.payload || {});
+    case "window.focus":
+      return await jobWindowFocus(job.payload || {});
+    case "window.unfocus":
+      return await jobWindowUnfocus(job.payload || {});
     case "page.dump":
       return await jobPageDump(job.payload || {});
     case "page.exec":
@@ -294,6 +298,7 @@ async function jobTabsOpen(payload) {
   const tabId = payload.tab_id ? Number(payload.tab_id) : 0;
   const background = !!payload.background;
   const openInWindow = !!payload.window;
+  const focus = !!payload.focus;
 
   let targetTabId;
 
@@ -360,6 +365,16 @@ async function jobTabsOpen(payload) {
   }
 
   const finalTab = await chrome.tabs.get(targetTabId);
+
+  if (focus) {
+    try {
+      await chrome.windows.update(finalTab.windowId, { focused: true, drawAttention: false });
+    } catch (_) {}
+    try {
+      await chrome.tabs.update(targetTabId, { active: true });
+    } catch (_) {}
+  }
+
   return {
     ok: true,
     value: {
@@ -367,6 +382,43 @@ async function jobTabsOpen(payload) {
       window_id: finalTab.windowId,
       url: finalTab.url || "",
       title: finalTab.title || "",
+    },
+  };
+}
+
+async function jobWindowFocus(payload) {
+  const tabId = payload.tab_id ? Number(payload.tab_id) : 0;
+  if (!tabId) {
+    throw new Error("tab_id is required");
+  }
+  const tab = await chrome.tabs.get(tabId);
+  await chrome.windows.update(tab.windowId, { focused: true, drawAttention: false });
+  await chrome.tabs.update(tabId, { active: true });
+  return {
+    ok: true,
+    value: {
+      tab_id: tab.id,
+      window_id: tab.windowId,
+      focused: true,
+    },
+  };
+}
+
+async function jobWindowUnfocus(payload) {
+  const tabId = payload.tab_id ? Number(payload.tab_id) : 0;
+  if (!tabId) {
+    throw new Error("tab_id is required");
+  }
+  const tab = await chrome.tabs.get(tabId);
+  // On macOS, {focused: false} may be a no-op if no other window claims focus,
+  // but it issues the platform unfocus call without minimizing.
+  await chrome.windows.update(tab.windowId, { focused: false });
+  return {
+    ok: true,
+    value: {
+      tab_id: tab.id,
+      window_id: tab.windowId,
+      focused: false,
     },
   };
 }

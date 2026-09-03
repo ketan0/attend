@@ -462,6 +462,140 @@ func TestCLIPageScrollRequiresTabID(t *testing.T) {
 	}
 }
 
+func TestCLIPageOpenWithFocus(t *testing.T) {
+	handler := func(j jobs.Job) jobs.Result {
+		if j.Kind != "tabs.open" {
+			return jobs.Result{Ok: false, Error: "wrong kind: " + j.Kind}
+		}
+		var p struct {
+			URL   string `json:"url"`
+			Focus bool   `json:"focus"`
+		}
+		if err := json.Unmarshal(j.Payload, &p); err != nil {
+			return jobs.Result{Ok: false, Error: "unmarshal: " + err.Error()}
+		}
+		if p.URL != "https://example.com/focus" || !p.Focus {
+			return jobs.Result{Ok: false, Error: "unexpected payload"}
+		}
+		v, _ := json.Marshal(map[string]any{
+			"tab_id":    12,
+			"window_id": 34,
+			"url":       "https://example.com/focus",
+			"title":     "Focused",
+		})
+		return jobs.Result{Ok: true, Value: v}
+	}
+	stdout, stderr, err := runCLIWithExtension(t, handler, "page", "open", "--url", "https://example.com/focus", "--focus")
+	if err != nil {
+		t.Fatalf("err: %v stderr=%s", err, stderr)
+	}
+	var out pageOpenResult
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("decode: %v stdout=%q", err, stdout)
+	}
+	if out.TabID != 12 || out.WindowID != 34 || out.URL != "https://example.com/focus" {
+		t.Errorf("got %+v", out)
+	}
+}
+
+func TestCLIPageFocus(t *testing.T) {
+	handler := func(j jobs.Job) jobs.Result {
+		if j.Kind != "window.focus" {
+			return jobs.Result{Ok: false, Error: "wrong kind: " + j.Kind}
+		}
+		var p struct {
+			TabID int `json:"tab_id"`
+		}
+		if err := json.Unmarshal(j.Payload, &p); err != nil {
+			return jobs.Result{Ok: false, Error: "unmarshal: " + err.Error()}
+		}
+		if p.TabID != 42 {
+			return jobs.Result{Ok: false, Error: "unexpected tab_id"}
+		}
+		v, _ := json.Marshal(map[string]any{
+			"tab_id":    42,
+			"window_id": 100,
+			"focused":   true,
+		})
+		return jobs.Result{Ok: true, Value: v}
+	}
+	stdout, stderr, err := runCLIWithExtension(t, handler, "page", "focus", "--tab-id", "42")
+	if err != nil {
+		t.Fatalf("err: %v stderr=%s", err, stderr)
+	}
+	var out pageFocusResult
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("decode: %v stdout=%q", err, stdout)
+	}
+	if out.TabID != 42 || out.WindowID != 100 || !out.Focused {
+		t.Errorf("got %+v", out)
+	}
+}
+
+func TestCLIPageFocusRequiresTabID(t *testing.T) {
+	called := false
+	handler := func(j jobs.Job) jobs.Result {
+		called = true
+		return jobs.Result{Ok: true, Value: json.RawMessage(`{}`)}
+	}
+	_, _, err := runCLIWithExtension(t, handler, "page", "focus")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if called {
+		t.Error("handler should not have been called")
+	}
+}
+
+func TestCLIPageUnfocus(t *testing.T) {
+	handler := func(j jobs.Job) jobs.Result {
+		if j.Kind != "window.unfocus" {
+			return jobs.Result{Ok: false, Error: "wrong kind: " + j.Kind}
+		}
+		var p struct {
+			TabID int `json:"tab_id"`
+		}
+		if err := json.Unmarshal(j.Payload, &p); err != nil {
+			return jobs.Result{Ok: false, Error: "unmarshal: " + err.Error()}
+		}
+		if p.TabID != 42 {
+			return jobs.Result{Ok: false, Error: "unexpected tab_id"}
+		}
+		v, _ := json.Marshal(map[string]any{
+			"tab_id":    42,
+			"window_id": 100,
+			"focused":   false,
+		})
+		return jobs.Result{Ok: true, Value: v}
+	}
+	stdout, stderr, err := runCLIWithExtension(t, handler, "page", "unfocus", "--tab-id", "42")
+	if err != nil {
+		t.Fatalf("err: %v stderr=%s", err, stderr)
+	}
+	var out pageFocusResult
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("decode: %v stdout=%q", err, stdout)
+	}
+	if out.TabID != 42 || out.WindowID != 100 || out.Focused {
+		t.Errorf("got %+v", out)
+	}
+}
+
+func TestCLIPageUnfocusRequiresTabID(t *testing.T) {
+	called := false
+	handler := func(j jobs.Job) jobs.Result {
+		called = true
+		return jobs.Result{Ok: true, Value: json.RawMessage(`{}`)}
+	}
+	_, _, err := runCLIWithExtension(t, handler, "page", "unfocus")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if called {
+		t.Error("handler should not have been called")
+	}
+}
+
 // silence unused-import warnings in case future tests drop a dep.
 var _ = client.New
 var _ = time.Second
