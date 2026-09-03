@@ -137,12 +137,53 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "attend-poll") poll();
 });
 
+// Per-tab ring buffer of network captures from xnet.js.
+// Map<tabId, Array<{url, status, body, ts}>> (max 10 entries per tab).
+const tabCaptures = new Map();
+const captureWaiters = new Map(); // tabId -> Array<function(item)>
+
+function recordCapture(tabId, item) {
+  let buf = tabCaptures.get(tabId);
+  if (!buf) {
+    buf = [];
+    tabCaptures.set(tabId, buf);
+  }
+  buf.push(item);
+  if (buf.length > 10) {
+    buf.shift();
+  }
+  const waiters = captureWaiters.get(tabId);
+  if (waiters && waiters.length > 0) {
+    for (const cb of [...waiters]) {
+      try {
+        cb(item);
+      } catch (_) {}
+    }
+  }
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  tabCaptures.delete(tabId);
+  captureWaiters.delete(tabId);
+});
+
 // Allow content scripts to request a fresh poll (e.g. after passing a
-// challenge so the cooldown is current).
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+// challenge so the cooldown is current), or relay network captures.
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.type === "attend-poll-now") {
     poll().then(() => sendResponse({ ok: true }));
     return true; // async response
+  }
+  if (msg && msg.type === "net.captured") {
+    const tabId = sender && sender.tab && sender.tab.id;
+    if (tabId) {
+      recordCapture(tabId, {
+        url: msg.url || "",
+        status: msg.status || 0,
+        body: msg.body || "",
+        ts: Date.now(),
+      });
+    }
   }
 });
 
@@ -214,6 +255,10 @@ async function runPageJob(job) {
       return await jobPageExec(job.payload || {});
     case "page.scroll":
       return await jobPageScroll(job.payload || {});
+    case "page.capture":
+      return await jobPageCapture(job.payload || {});
+    case "page.captures":
+      return await jobPageCaptures(job.payload || {});
     default:
       return { ok: false, error: "unknown job kind: " + job.kind };
   }
@@ -560,6 +605,183 @@ async function jobPageExec(payload) {
       url: tab.url || "",
       value: first.result === undefined ? null : first.result,
     },
+  };
+}
+
+async function jobPageCapture(payload) {
+  const url = payload.url;
+  if (!url || typeof url !== "string" || !url.trim()) {
+    throw new Error("url is required");
+  }
+  const match = payload.match;
+  if (!match || typeof match !== "string" || !match.trim()) {
+    throw new Error("match is required");
+  }
+  let regex;
+  try {
+    regex = new RegExp(match);
+  } catch (e) {
+    throw new Error("invalid match regex: " + e.message);
+  }
+
+  const timeoutMs =
+    typeof payload.timeout_ms === "number" && payload.timeout_ms > 0
+      ? payload.timeout_ms
+      : 25000;
+  const keepTab = !!payload.keep_tab;
+  const tabId = payload.tab_id ? Number(payload.tab_id) : 0;
+
+  let targetTabId;
+  const startTime = Date.now();
+
+  if (tabId) {
+    targetTabId = tabId;
+    tabCaptures.delete(targetTabId);
+    await chrome.tabs.update(targetTabId, { url: url });
+  } else {
+    let lastWin = null;
+    try {
+      lastWin = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+    } catch (_) {}
+    const createProps = { url: url, active: false };
+    if (lastWin && lastWin.id) {
+      createProps.windowId = lastWin.id;
+    }
+    const createdTab = await chrome.tabs.create(createProps);
+    targetTabId = createdTab.id;
+  }
+
+  if (!targetTabId) {
+    throw new Error("failed to get target tab id");
+  }
+
+  let matchedCapture = null;
+  let seenUrls = [];
+  try {
+    matchedCapture = await waitForCapture(targetTabId, regex, startTime, timeoutMs);
+  } finally {
+    seenUrls = (tabCaptures.get(targetTabId) || []).map((c) => c.url);
+    if (!keepTab && targetTabId) {
+      try {
+        await chrome.tabs.remove(targetTabId);
+      } catch (_) {}
+    }
+  }
+
+  if (matchedCapture) {
+    return {
+      ok: true,
+      tab_id: targetTabId,
+      url: matchedCapture.url,
+      status: matchedCapture.status,
+      body: matchedCapture.body,
+      value: {
+        ok: true,
+        tab_id: targetTabId,
+        url: matchedCapture.url,
+        status: matchedCapture.status,
+        body: matchedCapture.body,
+      },
+    };
+  } else {
+    return {
+      ok: false,
+      error: "capture timeout",
+      tab_id: targetTabId,
+      captured: seenUrls,
+      value: {
+        ok: false,
+        error: "capture timeout",
+        tab_id: targetTabId,
+        captured: seenUrls,
+      },
+    };
+  }
+}
+
+function waitForCapture(tabId, regex, startTime, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve) => {
+    function checkExisting() {
+      const buf = tabCaptures.get(tabId) || [];
+      return buf.find((c) => c.ts >= startTime && regex.test(c.url));
+    }
+
+    const existing = checkExisting();
+    if (existing) {
+      resolve(existing);
+      return;
+    }
+
+    let resolved = false;
+    let intervalId = null;
+
+    function onCapture(item) {
+      if (resolved) return;
+      if (item.ts >= startTime && regex.test(item.url)) {
+        cleanup();
+        resolved = true;
+        resolve(item);
+      }
+    }
+
+    function cleanup() {
+      if (intervalId) clearInterval(intervalId);
+      const list = captureWaiters.get(tabId);
+      if (list) {
+        const idx = list.indexOf(onCapture);
+        if (idx !== -1) list.splice(idx, 1);
+        if (list.length === 0) captureWaiters.delete(tabId);
+      }
+    }
+
+    if (!captureWaiters.has(tabId)) {
+      captureWaiters.set(tabId, []);
+    }
+    captureWaiters.get(tabId).push(onCapture);
+
+    intervalId = setInterval(() => {
+      if (resolved) return;
+      const found = checkExisting();
+      if (found) {
+        cleanup();
+        resolved = true;
+        resolve(found);
+        return;
+      }
+      if (Date.now() >= deadline) {
+        cleanup();
+        resolved = true;
+        resolve(null);
+      }
+    }, 100);
+  });
+}
+
+async function jobPageCaptures(payload) {
+  const tabId = payload.tab_id ? Number(payload.tab_id) : 0;
+  if (!tabId) {
+    throw new Error("tab_id is required");
+  }
+  const buf = tabCaptures.get(tabId) || [];
+  let list = buf;
+  if (payload.match) {
+    let regex;
+    try {
+      regex = new RegExp(payload.match);
+    } catch (e) {
+      throw new Error("invalid match regex: " + e.message);
+    }
+    list = list.filter((c) => regex.test(c.url));
+  }
+  const out = list.map((c) => ({
+    url: c.url,
+    status: c.status,
+    ts: c.ts,
+  }));
+  return {
+    ok: true,
+    value: out,
   };
 }
 

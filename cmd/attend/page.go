@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/ketan0/attend/internal/client"
+	"github.com/ketan0/attend/internal/jobs"
 	"github.com/ketan0/attend/internal/server"
 )
 
@@ -84,14 +85,16 @@ default is --active (the focused tab in the focused window).`,
 		newPageScrollCmd(c),
 		newPageFocusCmd(c),
 		newPageUnfocusCmd(c),
+		newPageCaptureCmd(c),
+		newPageCapturesCmd(c),
 	)
 	return cmd
 }
 
-func submitPageJob(c *client.Client, kind string, payload any, timeout string) (json.RawMessage, error) {
+func submitPageJobResult(c *client.Client, kind string, payload any, timeout string) (jobs.Result, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("marshal payload: %w", err)
+		return jobs.Result{}, fmt.Errorf("marshal payload: %w", err)
 	}
 	// Add a small slack on top of the daemon timeout so the HTTP client
 	// doesn't trip first.
@@ -104,11 +107,15 @@ func submitPageJob(c *client.Client, kind string, payload any, timeout string) (
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
-	result, err := c.SubmitPageJob(ctx, server.SubmitPageJobRequest{
+	return c.SubmitPageJob(ctx, server.SubmitPageJobRequest{
 		Kind:    kind,
 		Payload: raw,
 		Timeout: timeout,
 	})
+}
+
+func submitPageJob(c *client.Client, kind string, payload any, timeout string) (json.RawMessage, error) {
+	result, err := submitPageJobResult(c, kind, payload, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -512,6 +519,143 @@ window claims focus. Prints JSON {"tab_id":N,"window_id":W,"focused":false} on s
 	}
 	cmd.Flags().IntVar(&tabID, "tab-id", 0, "tab id whose window to unfocus (see attend page tabs)")
 	cmd.Flags().StringVar(&timeout, "timeout", "30s", "fail if the extension doesn't respond within this duration")
+	_ = cmd.MarkFlagRequired("tab-id")
+	return cmd
+}
+
+// --- page capture -----------------------------------------------------------
+
+func newPageCaptureCmd(c func() *client.Client) *cobra.Command {
+	var (
+		rawURL  string
+		match   string
+		timeout string
+		keepTab bool
+		tabID   int
+	)
+	cmd := &cobra.Command{
+		Use:   "capture",
+		Short: "Open a URL in a background tab and capture matching network response bodies.",
+		Long: `Opens URL in a new background tab (or navigates --tab-id if specified) and
+waits for a network response whose URL matches --match regex. Prints the job
+result JSON verbatim on stdout: {"ok":true,"tab_id":N,"url":"...","status":200,"body":"..."}
+where body is the raw response text. Unless --keep-tab is specified, closes the
+tab when capture completes or times out. Exits non-zero when ok is false.`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if strings.TrimSpace(rawURL) == "" {
+				return errors.New("--url is required")
+			}
+			if strings.TrimSpace(match) == "" {
+				return errors.New("--match is required")
+			}
+			if tabID < 0 {
+				return errors.New("--tab-id must be a positive integer")
+			}
+
+			payload := map[string]any{
+				"url":      rawURL,
+				"match":    match,
+				"keep_tab": keepTab,
+			}
+			if tabID > 0 {
+				payload["tab_id"] = tabID
+			}
+
+			// Provide timeout_ms for extension to time out slightly before the RPC timeout.
+			if timeout != "" {
+				if d, err := time.ParseDuration(timeout); err == nil {
+					timeoutMs := int(d.Milliseconds())
+					extTimeoutMs := timeoutMs - 2000
+					if extTimeoutMs < 1000 {
+						extTimeoutMs = timeoutMs
+					}
+					payload["timeout_ms"] = extTimeoutMs
+				}
+			}
+
+			res, err := submitPageJobResult(c(), "page.capture", payload, timeout)
+			if err != nil {
+				return err
+			}
+
+			var out map[string]any
+			if len(res.Value) > 0 {
+				if err := json.Unmarshal(res.Value, &out); err != nil {
+					return fmt.Errorf("decode capture result: %w", err)
+				}
+			} else {
+				out = map[string]any{
+					"ok":    res.Ok,
+					"error": res.Error,
+				}
+			}
+
+			if err := emit(cmd, out); err != nil {
+				return err
+			}
+
+			if okVal, _ := out["ok"].(bool); !okVal {
+				errMsg := "capture failed"
+				if e, ok := out["error"].(string); ok && e != "" {
+					errMsg = e
+				}
+				return errors.New(errMsg)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&rawURL, "url", "", "URL to open or navigate to")
+	cmd.Flags().StringVar(&match, "match", "TweetDetail", "regex to match captured network request URLs")
+	cmd.Flags().StringVar(&timeout, "timeout", "30s", "fail if the extension doesn't respond within this duration")
+	cmd.Flags().BoolVar(&keepTab, "keep-tab", false, "keep the tab open after capture completes or times out")
+	cmd.Flags().IntVar(&tabID, "tab-id", 0, "target an existing tab id instead of opening a new tab")
+	_ = cmd.MarkFlagRequired("url")
+	return cmd
+}
+
+// --- page captures ----------------------------------------------------------
+
+type pageCaptureSummary struct {
+	URL    string `json:"url"`
+	Status int    `json:"status"`
+	TS     int64  `json:"ts"`
+}
+
+func newPageCapturesCmd(c func() *client.Client) *cobra.Command {
+	var (
+		tabID   int
+		match   string
+		timeout string
+	)
+	cmd := &cobra.Command{
+		Use:   "captures",
+		Short: "List buffered network captures for a tab.",
+		Long: `Returns buffered network captures (URL, status, timestamp; no bodies) for
+tab --tab-id, optionally filtered by --match regex. Prints JSON array on stdout.`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if tabID <= 0 {
+				return errors.New("--tab-id is required")
+			}
+			payload := map[string]any{
+				"tab_id": tabID,
+			}
+			if strings.TrimSpace(match) != "" {
+				payload["match"] = match
+			}
+			value, err := submitPageJob(c(), "page.captures", payload, timeout)
+			if err != nil {
+				return err
+			}
+			var out []pageCaptureSummary
+			if err := json.Unmarshal(value, &out); err != nil {
+				return fmt.Errorf("decode captures: %w", err)
+			}
+			return emit(cmd, out)
+		},
+	}
+	cmd.Flags().IntVar(&tabID, "tab-id", 0, "tab id to inspect (see attend page tabs)")
+	cmd.Flags().StringVar(&match, "match", "", "optional regex filter for request URLs")
+	cmd.Flags().StringVar(&timeout, "timeout", "10s", "fail if the extension doesn't respond within this duration")
 	_ = cmd.MarkFlagRequired("tab-id")
 	return cmd
 }

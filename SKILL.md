@@ -332,6 +332,8 @@ attend inject add --id inj_my_script --match 'https://example.com/*' --js 'v2'
 | `attend page unfocus --tab-id N` | Unfocus the window enclosing tab without minimizing. Returns `{tab_id, window_id, focused: false}`. |
 | `attend page scroll --tab-id N [--by PIXELS] [--to-bottom]` | Scroll tab in page's MAIN world. Returns `{tab_id, scroll_y, scroll_height}`. |
 | `attend page close --tab-id N` | Close a browser tab by ID. Returns `{tab_id, closed: true}`. |
+| `attend page capture --url URL [--match RE] [--timeout D] [--keep-tab] [--tab-id N]` | Open URL in a background tab and capture matching network response body. Returns `{ok, tab_id, url, status, body}`. |
+| `attend page captures --tab-id N [--match RE]` | List buffered network captures `{url, status, ts}` for a tab. |
 | `attend page dump [selector]` | Dump the page's outerHTML to a temp file. Returns `{tab_id, url, title, file, bytes}`. |
 | `attend page exec [selector] (--js S \| --js-file F)` | Run a one-shot JS expression/function body in the tab and print its JSON-serialized return value. |
 
@@ -431,6 +433,8 @@ attend page focus --tab-id N [--timeout D]
 attend page unfocus --tab-id N [--timeout D]
 attend page scroll --tab-id N [--by PIXELS] [--to-bottom] [--timeout D]
 attend page close --tab-id N [--timeout D]
+attend page capture --url URL [--match RE] [--timeout D] [--keep-tab] [--tab-id N]
+attend page captures --tab-id N [--match RE] [--timeout D]
 attend page dump [--active | --tab-id N | --url-pattern P] [--out FILE] [--timeout D]
 attend page exec [--active | --tab-id N | --url-pattern P] (--js S | --js-file F) [--world MAIN|ISOLATED] [--timeout D]
 ```

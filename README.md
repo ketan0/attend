@@ -126,6 +126,12 @@ attend page scroll --tab-id 42 --to-bottom
 # Close a tab
 attend page close --tab-id 42
 
+# Open a URL in a background tab and capture matching network response bodies
+attend page capture --url https://x.com/user/status/123 --match TweetDetail
+
+# List buffered network captures for a tab
+attend page captures --tab-id 42
+
 # Dump page outerHTML to a temp file
 attend page dump --tab-id 42
 

@@ -596,6 +596,247 @@ func TestCLIPageUnfocusRequiresTabID(t *testing.T) {
 	}
 }
 
+func TestCLIPageCapture(t *testing.T) {
+	tests := []struct {
+		name         string
+		args         []string
+		handler      func(j jobs.Job) jobs.Result
+		wantOk       bool
+		wantErr      bool
+		wantBody     string
+		wantTabID    int
+		wantCaptured int
+	}{
+		{
+			name: "success default flags",
+			args: []string{"page", "capture", "--url", "https://x.com/user/status/123", "--match", "TweetDetail"},
+			handler: func(j jobs.Job) jobs.Result {
+				if j.Kind != "page.capture" {
+					return jobs.Result{Ok: false, Error: "wrong kind: " + j.Kind}
+				}
+				var p struct {
+					URL     string `json:"url"`
+					Match   string `json:"match"`
+					KeepTab bool   `json:"keep_tab"`
+					TabID   int    `json:"tab_id"`
+				}
+				if err := json.Unmarshal(j.Payload, &p); err != nil {
+					return jobs.Result{Ok: false, Error: "unmarshal: " + err.Error()}
+				}
+				if p.URL != "https://x.com/user/status/123" || p.Match != "TweetDetail" || p.KeepTab || p.TabID != 0 {
+					return jobs.Result{Ok: false, Error: fmt.Sprintf("unexpected payload: %+v", p)}
+				}
+				v, _ := json.Marshal(map[string]any{
+					"ok":     true,
+					"tab_id": 10,
+					"url":    "https://x.com/i/api/graphql/abc/TweetDetail",
+					"status": 200,
+					"body":   `{"data":{"threaded_conversation_with_injections_v2":{}}}`,
+				})
+				return jobs.Result{Ok: true, Value: v}
+			},
+			wantOk:    true,
+			wantErr:   false,
+			wantBody:  `{"data":{"threaded_conversation_with_injections_v2":{}}}`,
+			wantTabID: 10,
+		},
+		{
+			name: "success with keep-tab and tab-id",
+			args: []string{"page", "capture", "--url", "https://x.com/user/status/456", "--match", "TweetDetail", "--keep-tab", "--tab-id", "55"},
+			handler: func(j jobs.Job) jobs.Result {
+				var p struct {
+					URL     string `json:"url"`
+					KeepTab bool   `json:"keep_tab"`
+					TabID   int    `json:"tab_id"`
+				}
+				_ = json.Unmarshal(j.Payload, &p)
+				if !p.KeepTab || p.TabID != 55 {
+					return jobs.Result{Ok: false, Error: fmt.Sprintf("unexpected payload: %+v", p)}
+				}
+				v, _ := json.Marshal(map[string]any{
+					"ok":     true,
+					"tab_id": 55,
+					"url":    "https://x.com/i/api/graphql/def/TweetDetail",
+					"status": 200,
+					"body":   `{"data":{}}`,
+				})
+				return jobs.Result{Ok: true, Value: v}
+			},
+			wantOk:    true,
+			wantErr:   false,
+			wantBody:  `{"data":{}}`,
+			wantTabID: 55,
+		},
+		{
+			name: "timeout failure returns non-zero and prints captured urls",
+			args: []string{"page", "capture", "--url", "https://x.com/user/status/789", "--match", "TweetDetail"},
+			handler: func(j jobs.Job) jobs.Result {
+				v, _ := json.Marshal(map[string]any{
+					"ok":       false,
+					"error":    "capture timeout",
+					"tab_id":   10,
+					"captured": []string{"https://x.com/i/api/graphql/xyz/Other"},
+				})
+				return jobs.Result{Ok: false, Error: "capture timeout", Value: v}
+			},
+			wantOk:       false,
+			wantErr:      true,
+			wantTabID:    10,
+			wantCaptured: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, err := runCLIWithExtension(t, tc.handler, tc.args...)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error, got nil (stderr=%s)", stderr)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v stderr=%s", err, stderr)
+			}
+			var out map[string]any
+			if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+				t.Fatalf("decode stdout: %v stdout=%q", err, stdout)
+			}
+			if out["ok"] != tc.wantOk {
+				t.Errorf("ok = %v, want %v", out["ok"], tc.wantOk)
+			}
+			if tc.wantTabID != 0 && int(out["tab_id"].(float64)) != tc.wantTabID {
+				t.Errorf("tab_id = %v, want %d", out["tab_id"], tc.wantTabID)
+			}
+			if tc.wantBody != "" && out["body"] != tc.wantBody {
+				t.Errorf("body = %q, want %q", out["body"], tc.wantBody)
+			}
+			if tc.wantCaptured > 0 {
+				captured, ok := out["captured"].([]any)
+				if !ok || len(captured) != tc.wantCaptured {
+					t.Errorf("captured = %+v, want len %d", out["captured"], tc.wantCaptured)
+				}
+			}
+		})
+	}
+}
+
+func TestCLIPageCaptureValidation(t *testing.T) {
+	called := false
+	handler := func(j jobs.Job) jobs.Result {
+		called = true
+		return jobs.Result{Ok: true, Value: json.RawMessage(`{}`)}
+	}
+
+	// Missing --url
+	_, _, err := runCLIWithExtension(t, handler, "page", "capture", "--match", "TweetDetail")
+	if err == nil {
+		t.Error("expected error for missing --url")
+	}
+
+	// Empty --match
+	_, _, err = runCLIWithExtension(t, handler, "page", "capture", "--url", "https://x.com", "--match", "")
+	if err == nil {
+		t.Error("expected error for empty --match")
+	}
+
+	// Negative --tab-id
+	_, _, err = runCLIWithExtension(t, handler, "page", "capture", "--url", "https://x.com", "--tab-id", "-1")
+	if err == nil {
+		t.Error("expected error for negative --tab-id")
+	}
+
+	if called {
+		t.Error("handler should not have been called during validation failure")
+	}
+}
+
+func TestCLIPageCaptures(t *testing.T) {
+	tests := []struct {
+		name      string
+		args      []string
+		handler   func(j jobs.Job) jobs.Result
+		wantCount int
+		wantErr   bool
+	}{
+		{
+			name: "list all captures for tab",
+			args: []string{"page", "captures", "--tab-id", "42"},
+			handler: func(j jobs.Job) jobs.Result {
+				if j.Kind != "page.captures" {
+					return jobs.Result{Ok: false, Error: "wrong kind: " + j.Kind}
+				}
+				var p struct {
+					TabID int    `json:"tab_id"`
+					Match string `json:"match"`
+				}
+				if err := json.Unmarshal(j.Payload, &p); err != nil {
+					return jobs.Result{Ok: false, Error: "unmarshal: " + err.Error()}
+				}
+				if p.TabID != 42 || p.Match != "" {
+					return jobs.Result{Ok: false, Error: fmt.Sprintf("unexpected payload: %+v", p)}
+				}
+				v, _ := json.Marshal([]map[string]any{
+					{"url": "https://x.com/i/api/graphql/1/TweetDetail", "status": 200, "ts": 1000},
+					{"url": "https://x.com/i/api/graphql/2/HomeTimeline", "status": 200, "ts": 1050},
+				})
+				return jobs.Result{Ok: true, Value: v}
+			},
+			wantCount: 2,
+		},
+		{
+			name: "filter captures by match",
+			args: []string{"page", "captures", "--tab-id", "42", "--match", "TweetDetail"},
+			handler: func(j jobs.Job) jobs.Result {
+				var p struct {
+					TabID int    `json:"tab_id"`
+					Match string `json:"match"`
+				}
+				_ = json.Unmarshal(j.Payload, &p)
+				if p.TabID != 42 || p.Match != "TweetDetail" {
+					return jobs.Result{Ok: false, Error: fmt.Sprintf("unexpected payload: %+v", p)}
+				}
+				v, _ := json.Marshal([]map[string]any{
+					{"url": "https://x.com/i/api/graphql/1/TweetDetail", "status": 200, "ts": 1000},
+				})
+				return jobs.Result{Ok: true, Value: v}
+			},
+			wantCount: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, err := runCLIWithExtension(t, tc.handler, tc.args...)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error, got nil (stderr=%s)", stderr)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v stderr=%s", err, stderr)
+			}
+			var out []map[string]any
+			if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+				t.Fatalf("decode stdout: %v stdout=%q", err, stdout)
+			}
+			if len(out) != tc.wantCount {
+				t.Errorf("got %d captures, want %d", len(out), tc.wantCount)
+			}
+		})
+	}
+}
+
+func TestCLIPageCapturesRequiresTabID(t *testing.T) {
+	called := false
+	handler := func(j jobs.Job) jobs.Result {
+		called = true
+		return jobs.Result{Ok: true, Value: json.RawMessage(`{}`)}
+	}
+	_, _, err := runCLIWithExtension(t, handler, "page", "captures")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if called {
+		t.Error("handler should not have been called")
+	}
+}
+
 // silence unused-import warnings in case future tests drop a dep.
 var _ = client.New
 var _ = time.Second

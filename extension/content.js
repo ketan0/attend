@@ -243,3 +243,20 @@ function escapeHtml(s) {
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   }[c]));
 }
+
+// Relay network captures from MAIN world (xnet.js) to background service worker.
+window.addEventListener("message", (event) => {
+  if (event.source !== window) return;
+  const data = event.data;
+  if (!data || data.__attend !== "net.capture") return;
+  if (!chrome.runtime?.id) return;
+  try {
+    chrome.runtime.sendMessage({
+      type: "net.captured",
+      url: data.url,
+      status: data.status,
+      body: data.body,
+    });
+  } catch (_) {}
+});
+
