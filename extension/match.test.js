@@ -7,6 +7,7 @@ const {
   pickEffective,
   compileMatchPattern,
   injectionMatches,
+  isFeedUrl,
 } = require("./match.js");
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -187,4 +188,25 @@ test("injectionMatches — match wins, exclude vetos", () => {
 
 test("injectionMatches — empty match never matches", () => {
   assert.equal(injectionMatches({ match: [] }, "https://example.com/"), false);
+});
+
+test("isFeedUrl — matches x.com/home and twitter.com/home", () => {
+  assert.equal(isFeedUrl("https://x.com/home"), true);
+  assert.equal(isFeedUrl("https://x.com/home/"), true);
+  assert.equal(isFeedUrl("https://twitter.com/home"), true);
+  assert.equal(isFeedUrl("https://twitter.com/home/"), true);
+  assert.equal(isFeedUrl("http://x.com/home"), true);
+  assert.equal(isFeedUrl("https://mobile.x.com/home"), true);
+  assert.equal(isFeedUrl("https://x.com/home?lang=en"), true);
+  assert.equal(isFeedUrl("https://x.com/home#main"), true);
+});
+
+test("isFeedUrl — does not match non-feed Twitter URLs or other domains", () => {
+  assert.equal(isFeedUrl("https://x.com/RobinhoodApp/status/123"), false);
+  assert.equal(isFeedUrl("https://x.com/notifications"), false);
+  assert.equal(isFeedUrl("https://twitter.com/explore"), false);
+  assert.equal(isFeedUrl("https://example.com/home"), false);
+  assert.equal(isFeedUrl("not-a-url"), false);
+  assert.equal(isFeedUrl(""), false);
+  assert.equal(isFeedUrl(null), false);
 });

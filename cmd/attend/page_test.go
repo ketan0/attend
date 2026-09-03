@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -178,6 +179,286 @@ func TestCLIPageRespectsExplicitOutFile(t *testing.T) {
 	_ = json.Unmarshal([]byte(stdout), &out)
 	if out.File != dest {
 		t.Errorf("file = %q, want %q", out.File, dest)
+	}
+}
+
+func TestCLIPageOpenNewTab(t *testing.T) {
+	handler := func(j jobs.Job) jobs.Result {
+		if j.Kind != "tabs.open" {
+			return jobs.Result{Ok: false, Error: "wrong kind: " + j.Kind}
+		}
+		var p struct {
+			URL        string `json:"url"`
+			TabID      int    `json:"tab_id"`
+			Background bool   `json:"background"`
+		}
+		if err := json.Unmarshal(j.Payload, &p); err != nil {
+			return jobs.Result{Ok: false, Error: "unmarshal: " + err.Error()}
+		}
+		if p.URL != "https://example.com/" {
+			return jobs.Result{Ok: false, Error: "wrong url: " + p.URL}
+		}
+		if !p.Background {
+			return jobs.Result{Ok: false, Error: "expected background=true"}
+		}
+		if p.TabID != 0 {
+			return jobs.Result{Ok: false, Error: "expected tab_id=0"}
+		}
+		v, _ := json.Marshal(map[string]any{
+			"tab_id": 42,
+			"url":    "https://example.com/",
+			"title":  "Example Domain",
+		})
+		return jobs.Result{Ok: true, Value: v}
+	}
+	stdout, stderr, err := runCLIWithExtension(t, handler, "page", "open", "--url", "https://example.com/", "--background")
+	if err != nil {
+		t.Fatalf("err: %v stderr=%s", err, stderr)
+	}
+	var out pageOpenResult
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("decode: %v stdout=%q", err, stdout)
+	}
+	if out.TabID != 42 || out.URL != "https://example.com/" || out.Title != "Example Domain" {
+		t.Errorf("got %+v", out)
+	}
+}
+
+func TestCLIPageOpenExistingTab(t *testing.T) {
+	handler := func(j jobs.Job) jobs.Result {
+		if j.Kind != "tabs.open" {
+			return jobs.Result{Ok: false, Error: "wrong kind: " + j.Kind}
+		}
+		var p struct {
+			URL   string `json:"url"`
+			TabID int    `json:"tab_id"`
+		}
+		if err := json.Unmarshal(j.Payload, &p); err != nil {
+			return jobs.Result{Ok: false, Error: "unmarshal: " + err.Error()}
+		}
+		if p.TabID != 42 || p.URL != "https://example.com/sub" {
+			return jobs.Result{Ok: false, Error: "unexpected payload"}
+		}
+		v, _ := json.Marshal(map[string]any{
+			"tab_id": 42,
+			"url":    "https://example.com/sub",
+			"title":  "Sub",
+		})
+		return jobs.Result{Ok: true, Value: v}
+	}
+	stdout, stderr, err := runCLIWithExtension(t, handler, "page", "open", "--url", "https://example.com/sub", "--tab-id", "42")
+	if err != nil {
+		t.Fatalf("err: %v stderr=%s", err, stderr)
+	}
+	var out pageOpenResult
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("decode: %v stdout=%q", err, stdout)
+	}
+	if out.TabID != 42 || out.URL != "https://example.com/sub" || out.Title != "Sub" {
+		t.Errorf("got %+v", out)
+	}
+}
+
+func TestCLIPageOpenRequiresURL(t *testing.T) {
+	called := false
+	handler := func(j jobs.Job) jobs.Result {
+		called = true
+		return jobs.Result{Ok: true, Value: json.RawMessage(`{}`)}
+	}
+	_, _, err := runCLIWithExtension(t, handler, "page", "open")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if called {
+		t.Error("handler should not have been called")
+	}
+}
+
+func TestCLIPageClose(t *testing.T) {
+	handler := func(j jobs.Job) jobs.Result {
+		if j.Kind != "tabs.close" {
+			return jobs.Result{Ok: false, Error: "wrong kind: " + j.Kind}
+		}
+		var p struct {
+			TabID int `json:"tab_id"`
+		}
+		if err := json.Unmarshal(j.Payload, &p); err != nil {
+			return jobs.Result{Ok: false, Error: "unmarshal: " + err.Error()}
+		}
+		if p.TabID != 42 {
+			return jobs.Result{Ok: false, Error: "unexpected tab_id"}
+		}
+		v, _ := json.Marshal(map[string]any{
+			"tab_id": 42,
+			"closed": true,
+		})
+		return jobs.Result{Ok: true, Value: v}
+	}
+	stdout, stderr, err := runCLIWithExtension(t, handler, "page", "close", "--tab-id", "42")
+	if err != nil {
+		t.Fatalf("err: %v stderr=%s", err, stderr)
+	}
+	var out pageCloseResult
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("decode: %v stdout=%q", err, stdout)
+	}
+	if out.TabID != 42 || !out.Closed {
+		t.Errorf("got %+v", out)
+	}
+}
+
+func TestCLIPageCloseRequiresTabID(t *testing.T) {
+	called := false
+	handler := func(j jobs.Job) jobs.Result {
+		called = true
+		return jobs.Result{Ok: true, Value: json.RawMessage(`{}`)}
+	}
+	_, _, err := runCLIWithExtension(t, handler, "page", "close")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if called {
+		t.Error("handler should not have been called")
+	}
+}
+
+func TestCLIPageOpenFailureReportsError(t *testing.T) {
+	handler := func(j jobs.Job) jobs.Result {
+		return jobs.Result{Ok: false, Error: "cannot navigate feed tab (x.com/home)"}
+	}
+	_, stderr, err := runCLIWithExtension(t, handler, "page", "open", "--url", "https://example.com", "--tab-id", "1")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "cannot navigate feed tab (x.com/home)") &&
+		!strings.Contains(stderr, "cannot navigate feed tab (x.com/home)") {
+		t.Errorf("expected feed tab error, got err=%v stderr=%s", err, stderr)
+	}
+}
+
+func TestCLIPageOpenWindow(t *testing.T) {
+	handler := func(j jobs.Job) jobs.Result {
+		if j.Kind != "tabs.open" {
+			return jobs.Result{Ok: false, Error: "wrong kind: " + j.Kind}
+		}
+		var p struct {
+			URL        string `json:"url"`
+			Window     bool   `json:"window"`
+			Background bool   `json:"background"`
+		}
+		if err := json.Unmarshal(j.Payload, &p); err != nil {
+			return jobs.Result{Ok: false, Error: "unmarshal: " + err.Error()}
+		}
+		if p.URL != "https://example.com/win" || !p.Window || !p.Background {
+			return jobs.Result{Ok: false, Error: "unexpected payload"}
+		}
+		v, _ := json.Marshal(map[string]any{
+			"tab_id":    88,
+			"window_id": 99,
+			"url":       "https://example.com/win",
+			"title":     "Window Example",
+		})
+		return jobs.Result{Ok: true, Value: v}
+	}
+	stdout, stderr, err := runCLIWithExtension(t, handler, "page", "open", "--url", "https://example.com/win", "--window")
+	if err != nil {
+		t.Fatalf("err: %v stderr=%s", err, stderr)
+	}
+	var out pageOpenResult
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("decode: %v stdout=%q", err, stdout)
+	}
+	if out.TabID != 88 || out.WindowID != 99 || out.URL != "https://example.com/win" || out.Title != "Window Example" {
+		t.Errorf("got %+v", out)
+	}
+}
+
+func TestCLIPageScrollBy(t *testing.T) {
+	handler := func(j jobs.Job) jobs.Result {
+		if j.Kind != "page.scroll" {
+			return jobs.Result{Ok: false, Error: "wrong kind: " + j.Kind}
+		}
+		var p struct {
+			Tab struct {
+				TabID int `json:"tab_id"`
+			} `json:"tab"`
+			By int `json:"by"`
+		}
+		if err := json.Unmarshal(j.Payload, &p); err != nil {
+			return jobs.Result{Ok: false, Error: "unmarshal: " + err.Error()}
+		}
+		if p.Tab.TabID != 42 || p.By != 600 {
+			return jobs.Result{Ok: false, Error: fmt.Sprintf("unexpected payload: %+v", p)}
+		}
+		v, _ := json.Marshal(map[string]any{
+			"tab_id":        42,
+			"scroll_y":      600,
+			"scroll_height": 2400,
+		})
+		return jobs.Result{Ok: true, Value: v}
+	}
+	stdout, stderr, err := runCLIWithExtension(t, handler, "page", "scroll", "--tab-id", "42", "--by", "600")
+	if err != nil {
+		t.Fatalf("err: %v stderr=%s", err, stderr)
+	}
+	var out pageScrollResult
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("decode: %v stdout=%q", err, stdout)
+	}
+	if out.TabID != 42 || out.ScrollY != 600 || out.ScrollHeight != 2400 {
+		t.Errorf("got %+v", out)
+	}
+}
+
+func TestCLIPageScrollToBottom(t *testing.T) {
+	handler := func(j jobs.Job) jobs.Result {
+		if j.Kind != "page.scroll" {
+			return jobs.Result{Ok: false, Error: "wrong kind: " + j.Kind}
+		}
+		var p struct {
+			Tab struct {
+				TabID int `json:"tab_id"`
+			} `json:"tab"`
+			ToBottom bool `json:"to_bottom"`
+		}
+		if err := json.Unmarshal(j.Payload, &p); err != nil {
+			return jobs.Result{Ok: false, Error: "unmarshal: " + err.Error()}
+		}
+		if p.Tab.TabID != 42 || !p.ToBottom {
+			return jobs.Result{Ok: false, Error: fmt.Sprintf("unexpected payload: %+v", p)}
+		}
+		v, _ := json.Marshal(map[string]any{
+			"tab_id":        42,
+			"scroll_y":      2400,
+			"scroll_height": 2400,
+		})
+		return jobs.Result{Ok: true, Value: v}
+	}
+	stdout, stderr, err := runCLIWithExtension(t, handler, "page", "scroll", "--tab-id", "42", "--to-bottom")
+	if err != nil {
+		t.Fatalf("err: %v stderr=%s", err, stderr)
+	}
+	var out pageScrollResult
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("decode: %v stdout=%q", err, stdout)
+	}
+	if out.TabID != 42 || out.ScrollY != 2400 || out.ScrollHeight != 2400 {
+		t.Errorf("got %+v", out)
+	}
+}
+
+func TestCLIPageScrollRequiresTabID(t *testing.T) {
+	called := false
+	handler := func(j jobs.Job) jobs.Result {
+		called = true
+		return jobs.Result{Ok: true, Value: json.RawMessage(`{}`)}
+	}
+	_, _, err := runCLIWithExtension(t, handler, "page", "scroll")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if called {
+		t.Error("handler should not have been called")
 	}
 }
 

@@ -327,6 +327,9 @@ attend inject add --id inj_my_script --match 'https://example.com/*' --js 'v2'
 | Command | Purpose |
 |---|---|
 | `attend page tabs` | List every open tab as JSON: `[{tab_id, url, title, active, window_id}]`. |
+| `attend page open --url URL [--tab-id N] [--background] [--window]` | Open URL in a new tab (in background if `--background`, or in a new unfocused window if `--window`) or navigate existing tab `--tab-id`. Waits for status "complete". Returns `{tab_id, window_id, url, title}`. |
+| `attend page scroll --tab-id N [--by PIXELS] [--to-bottom]` | Scroll tab in page's MAIN world. Returns `{tab_id, scroll_y, scroll_height}`. |
+| `attend page close --tab-id N` | Close a browser tab by ID. Returns `{tab_id, closed: true}`. |
 | `attend page dump [selector]` | Dump the page's outerHTML to a temp file. Returns `{tab_id, url, title, file, bytes}`. |
 | `attend page exec [selector] (--js S \| --js-file F)` | Run a one-shot JS expression/function body in the tab and print its JSON-serialized return value. |
 
@@ -421,6 +424,9 @@ attend inject ls
 attend inject get <id>
 attend inject rm <id>
 attend page tabs [--timeout D]
+attend page open --url URL [--tab-id N] [--background] [--window] [--timeout D]
+attend page scroll --tab-id N [--by PIXELS] [--to-bottom] [--timeout D]
+attend page close --tab-id N [--timeout D]
 attend page dump [--active | --tab-id N | --url-pattern P] [--out FILE] [--timeout D]
 attend page exec [--active | --tab-id N | --url-pattern P] (--js S | --js-file F) [--world MAIN|ISOLATED] [--timeout D]
 ```

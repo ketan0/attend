@@ -137,11 +137,30 @@
     return true;
   }
 
+  // isFeedUrl returns true if urlStr points to Twitter/X's home feed
+  // (https://x.com/home or https://twitter.com/home).
+  function isFeedUrl(urlStr) {
+    if (!urlStr) return false;
+    let u;
+    try {
+      u = new URL(urlStr);
+    } catch (_) {
+      return false;
+    }
+    const host = (u.hostname || "").toLowerCase();
+    const isXDomain = host === "x.com" || host.endsWith(".x.com") ||
+                      host === "twitter.com" || host.endsWith(".twitter.com");
+    if (!isXDomain) return false;
+    const path = (u.pathname || "/").toLowerCase().replace(/\/+$/, "");
+    return path === "/home";
+  }
+
   return {
     targetMatches: targetMatches,
     parseDurationMs: parseDurationMs,
     pickEffective: pickEffective,
     compileMatchPattern: compileMatchPattern,
     injectionMatches: injectionMatches,
+    isFeedUrl: isFeedUrl,
   };
 });

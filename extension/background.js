@@ -200,10 +200,16 @@ async function runPageJob(job) {
   switch (job.kind) {
     case "tabs.list":
       return await jobTabsList();
+    case "tabs.open":
+      return await jobTabsOpen(job.payload || {});
+    case "tabs.close":
+      return await jobTabsClose(job.payload || {});
     case "page.dump":
       return await jobPageDump(job.payload || {});
     case "page.exec":
       return await jobPageExec(job.payload || {});
+    case "page.scroll":
+      return await jobPageScroll(job.payload || {});
     default:
       return { ok: false, error: "unknown job kind: " + job.kind };
   }
@@ -221,6 +227,201 @@ async function jobTabsList() {
     };
   });
   return { ok: true, value: out };
+}
+
+// getWindowLeft attempts to place the window on the right side of the screen
+// via chrome.system.display, falling back to 0.
+async function getWindowLeft(width = 900) {
+  try {
+    if (chrome.system && chrome.system.display && chrome.system.display.getInfo) {
+      const displays = await chrome.system.display.getInfo();
+      if (displays && displays.length > 0) {
+        const bounds = displays[0].bounds;
+        if (bounds && bounds.width) {
+          return Math.max(0, bounds.width - 920);
+        }
+      }
+    }
+  } catch (_) {}
+  return 0;
+}
+
+// isFeedTab returns true if the tab is currently at Twitter/X's home feed.
+function isFeedTab(tab) {
+  if (!tab) return false;
+  return attendMatch.isFeedUrl(tab.url) || attendMatch.isFeedUrl(tab.pendingUrl);
+}
+
+// waitForTabComplete listens for chrome.tabs.onUpdated until the specified
+// tab transitions to status === "complete", or rejects if closed / timed out.
+function waitForTabComplete(tabId, timeoutMs = 300000) {
+  let cleanup;
+  let timer;
+  const promise = new Promise((resolve, reject) => {
+    function onUpdated(updatedTabId, changeInfo, tab) {
+      if (updatedTabId === tabId && changeInfo.status === "complete") {
+        cleanup();
+        resolve(tab);
+      }
+    }
+    function onRemoved(removedTabId) {
+      if (removedTabId === tabId) {
+        cleanup();
+        reject(new Error(`tab ${tabId} was closed before loading completed`));
+      }
+    }
+    cleanup = function () {
+      if (timer) clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+    };
+    timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`timed out waiting for tab ${tabId} to complete loading`));
+    }, timeoutMs);
+
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+  });
+  return { promise, cancel: cleanup };
+}
+
+async function jobTabsOpen(payload) {
+  const url = payload.url;
+  if (!url || typeof url !== "string" || !url.trim()) {
+    throw new Error("url is required");
+  }
+  const tabId = payload.tab_id ? Number(payload.tab_id) : 0;
+  const background = !!payload.background;
+  const openInWindow = !!payload.window;
+
+  let targetTabId;
+
+  if (tabId) {
+    const existing = await chrome.tabs.get(tabId);
+    if (isFeedTab(existing)) {
+      throw new Error("cannot navigate feed tab (x.com/home)");
+    }
+    targetTabId = tabId;
+    const waiter = waitForTabComplete(targetTabId);
+    try {
+      await chrome.tabs.update(targetTabId, { url: url });
+      await waiter.promise;
+    } catch (e) {
+      waiter.cancel();
+      throw e;
+    }
+  } else if (openInWindow) {
+    const left = await getWindowLeft(900);
+    const win = await chrome.windows.create({
+      url: url,
+      focused: false,
+      type: "normal",
+      width: 900,
+      height: 1200,
+      left: left,
+      top: 0,
+    });
+    let newTabId;
+    if (win.tabs && win.tabs.length > 0) {
+      newTabId = win.tabs[0].id;
+    } else {
+      const tabs = await chrome.tabs.query({ windowId: win.id });
+      newTabId = tabs[0] ? tabs[0].id : null;
+    }
+    if (!newTabId) {
+      throw new Error("failed to get tab id for created window");
+    }
+    targetTabId = newTabId;
+    const waiter = waitForTabComplete(targetTabId);
+    try {
+      await waiter.promise;
+    } catch (e) {
+      waiter.cancel();
+      throw e;
+    }
+  } else {
+    const createdTab = await chrome.tabs.create({
+      url: url,
+      active: !background,
+    });
+    targetTabId = createdTab.id;
+    if (createdTab.status === "complete" && (createdTab.url === url || url === "about:blank")) {
+      // Tab load was already complete synchronously.
+    } else {
+      const waiter = waitForTabComplete(targetTabId);
+      try {
+        await waiter.promise;
+      } catch (e) {
+        waiter.cancel();
+        throw e;
+      }
+    }
+  }
+
+  const finalTab = await chrome.tabs.get(targetTabId);
+  return {
+    ok: true,
+    value: {
+      tab_id: finalTab.id,
+      window_id: finalTab.windowId,
+      url: finalTab.url || "",
+      title: finalTab.title || "",
+    },
+  };
+}
+
+async function jobTabsClose(payload) {
+  const tabId = payload.tab_id ? Number(payload.tab_id) : 0;
+  if (!tabId) {
+    throw new Error("tab_id is required");
+  }
+  const tab = await chrome.tabs.get(tabId);
+  if (isFeedTab(tab)) {
+    throw new Error("cannot close feed tab (x.com/home)");
+  }
+  await chrome.tabs.remove(tabId);
+  return {
+    ok: true,
+    value: {
+      tab_id: tabId,
+      closed: true,
+    },
+  };
+}
+
+async function jobPageScroll(payload) {
+  const tabSelector = payload.tab || (payload.tab_id ? { tab_id: payload.tab_id } : {});
+  const tab = await resolveTab(tabSelector);
+  const toBottom = !!payload.to_bottom;
+  const by = typeof payload.by === "number" ? payload.by : 1200;
+
+  const results = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    world: "MAIN",
+    func: function (byPixels, scrollBottom) {
+      if (scrollBottom) {
+        window.scrollTo(0, document.body.scrollHeight);
+      } else {
+        window.scrollBy(0, byPixels);
+      }
+      return {
+        scroll_y: Math.round(window.scrollY || window.pageYOffset || 0),
+        scroll_height: Math.round(document.body.scrollHeight || document.documentElement.scrollHeight || 0),
+      };
+    },
+    args: [by, toBottom],
+  });
+
+  const res = (results && results[0] && results[0].result) || {};
+  return {
+    ok: true,
+    value: {
+      tab_id: tab.id,
+      scroll_y: typeof res.scroll_y === "number" ? res.scroll_y : 0,
+      scroll_height: typeof res.scroll_height === "number" ? res.scroll_height : 0,
+    },
+  };
 }
 
 async function resolveTab(selector) {

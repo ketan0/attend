@@ -52,7 +52,8 @@ func newRoot() *cobra.Command {
 		Short: "Shape and guide your attention by creating block/nudge/friction rules.",
 		// Agents parse stdout/stderr; cobra's usage spam on every error is
 		// noise. Errors are still printed (cobra prints "Error: ..." once).
-		SilenceUsage: true,
+		SilenceUsage:     true,
+		TraverseChildren: true,
 	}
 	root.PersistentFlags().StringVar(&baseURL, "url", defaultBaseURL, "attendd base URL")
 

@@ -68,17 +68,20 @@ func newPageCmd(c func() *client.Client) *cobra.Command {
 		Use:   "page",
 		Short: "Inspect and act on live browser tabs (ephemeral RPC into the extension).",
 		Long: `Ephemeral page RPC: list tabs, dump the HTML of a tab to a temp file,
-or run a one-shot JavaScript expression in a tab and return its value.
+run a one-shot JavaScript expression in a tab, open or navigate tabs, scroll, and close tabs.
 
 These commands block on the daemon → extension round-trip and time out
 (default 30s) if the extension isn't reachable. Selector flags
-(--active|--tab-id|--url-pattern) pick which tab to target; default is
---active (the focused tab in the focused window).`,
+(--active|--tab-id|--url-pattern) pick which tab to target for dump/exec;
+default is --active (the focused tab in the focused window).`,
 	}
 	cmd.AddCommand(
 		newPageTabsCmd(c),
 		newPageDumpCmd(c),
 		newPageExecCmd(c),
+		newPageOpenCmd(c),
+		newPageCloseCmd(c),
+		newPageScrollCmd(c),
 	)
 	return cmd
 }
@@ -262,5 +265,165 @@ project them to plain objects/strings before returning.`,
 	cmd.Flags().StringVar(&jsFile, "js-file", "", "path to JS file (use - for stdin)")
 	cmd.Flags().StringVar(&world, "world", "MAIN", "MAIN|ISOLATED execution world")
 	cmd.Flags().StringVar(&timeout, "timeout", "30s", "fail if the extension doesn't respond within this duration")
+	return cmd
+}
+
+// --- page open --------------------------------------------------------------
+
+type pageOpenResult struct {
+	TabID    int    `json:"tab_id"`
+	WindowID int    `json:"window_id"`
+	URL      string `json:"url"`
+	Title    string `json:"title"`
+}
+
+func newPageOpenCmd(c func() *client.Client) *cobra.Command {
+	var (
+		rawURL     string
+		tabID      int
+		background bool
+		asWindow   bool
+		timeout    string
+	)
+	cmd := &cobra.Command{
+		Use:   "open",
+		Short: "Open a URL in a new or existing browser tab.",
+		Long: `Opens URL in a new tab (chrome.tabs.create, active:false when --background)
+or in a new unfocused window (when --window), or navigates an existing tab
+(chrome.tabs.update) when --tab-id is given.
+Waits until the tab load status is "complete" (chrome.tabs.onUpdated), then
+prints JSON {"tab_id":N,"window_id":W,"url":"...","title":"..."} on stdout.
+Exit non-zero with a message on stderr on failure.`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if strings.TrimSpace(rawURL) == "" {
+				return errors.New("--url is required")
+			}
+			if tabID < 0 {
+				return errors.New("--tab-id must be a positive integer")
+			}
+			payload := map[string]any{
+				"url": rawURL,
+			}
+			if tabID > 0 {
+				payload["tab_id"] = tabID
+			}
+			if asWindow {
+				payload["window"] = true
+				payload["background"] = true
+			} else if background {
+				payload["background"] = true
+			}
+			value, err := submitPageJob(c(), "tabs.open", payload, timeout)
+			if err != nil {
+				return err
+			}
+			var out pageOpenResult
+			if err := json.Unmarshal(value, &out); err != nil {
+				return fmt.Errorf("decode open result: %w", err)
+			}
+			return emit(cmd, out)
+		},
+	}
+	cmd.Flags().StringVar(&rawURL, "url", "", "URL to open or navigate to")
+	cmd.Flags().IntVar(&tabID, "tab-id", 0, "target an existing tab id instead of opening a new tab")
+	cmd.Flags().BoolVar(&background, "background", false, "open tab in background (active: false)")
+	cmd.Flags().BoolVar(&asWindow, "window", false, "open page in a new unfocused window")
+	cmd.Flags().StringVar(&timeout, "timeout", "30s", "fail if the extension doesn't respond within this duration")
+	_ = cmd.MarkFlagRequired("url")
+	return cmd
+}
+
+// --- page close -------------------------------------------------------------
+
+type pageCloseResult struct {
+	TabID  int  `json:"tab_id"`
+	Closed bool `json:"closed"`
+}
+
+func newPageCloseCmd(c func() *client.Client) *cobra.Command {
+	var (
+		tabID   int
+		timeout string
+	)
+	cmd := &cobra.Command{
+		Use:   "close",
+		Short: "Close a browser tab by ID.",
+		Long: `Closes a browser tab via chrome.tabs.remove and prints
+{"tab_id":N,"closed":true} on stdout. Exit non-zero with a message on
+stderr on failure.`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if tabID <= 0 {
+				return errors.New("--tab-id is required")
+			}
+			payload := map[string]any{
+				"tab_id": tabID,
+			}
+			value, err := submitPageJob(c(), "tabs.close", payload, timeout)
+			if err != nil {
+				return err
+			}
+			var out pageCloseResult
+			if err := json.Unmarshal(value, &out); err != nil {
+				return fmt.Errorf("decode close result: %w", err)
+			}
+			return emit(cmd, out)
+		},
+	}
+	cmd.Flags().IntVar(&tabID, "tab-id", 0, "tab id to close (see attend page tabs)")
+	cmd.Flags().StringVar(&timeout, "timeout", "30s", "fail if the extension doesn't respond within this duration")
+	_ = cmd.MarkFlagRequired("tab-id")
+	return cmd
+}
+
+// --- page scroll ------------------------------------------------------------
+
+type pageScrollResult struct {
+	TabID        int `json:"tab_id"`
+	ScrollY      int `json:"scroll_y"`
+	ScrollHeight int `json:"scroll_height"`
+}
+
+func newPageScrollCmd(c func() *client.Client) *cobra.Command {
+	var (
+		tabID    int
+		by       int
+		toBottom bool
+		timeout  string
+	)
+	cmd := &cobra.Command{
+		Use:   "scroll",
+		Short: "Scroll a browser tab by pixels or to bottom.",
+		Long: `Scrolls a browser tab via window.scrollBy(0, by) or scrollTo(0, document.body.scrollHeight)
+in the page's MAIN world, and prints JSON {"tab_id":N,"scroll_y":Y,"scroll_height":H} on stdout.`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if tabID <= 0 {
+				return errors.New("--tab-id is required")
+			}
+			payload := map[string]any{
+				"tab": map[string]any{
+					"tab_id": tabID,
+				},
+			}
+			if toBottom {
+				payload["to_bottom"] = true
+			} else {
+				payload["by"] = by
+			}
+			value, err := submitPageJob(c(), "page.scroll", payload, timeout)
+			if err != nil {
+				return err
+			}
+			var out pageScrollResult
+			if err := json.Unmarshal(value, &out); err != nil {
+				return fmt.Errorf("decode scroll result: %w", err)
+			}
+			return emit(cmd, out)
+		},
+	}
+	cmd.Flags().IntVar(&tabID, "tab-id", 0, "tab id to scroll (see attend page tabs)")
+	cmd.Flags().IntVar(&by, "by", 1200, "number of pixels to scroll by (default 1200)")
+	cmd.Flags().BoolVar(&toBottom, "to-bottom", false, "scroll directly to document bottom")
+	cmd.Flags().StringVar(&timeout, "timeout", "30s", "fail if the extension doesn't respond within this duration")
+	_ = cmd.MarkFlagRequired("tab-id")
 	return cmd
 }

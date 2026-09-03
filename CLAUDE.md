@@ -125,6 +125,9 @@ sudo install -m 0755 /tmp/attend-new /usr/local/bin/attend
 # 2. Cmd+Shift+R any tab where you want the new content script to apply
 # (Existing tabs keep running the previously-injected content script
 # until they navigate.)
+# NOTE: Unpacked extension changes require explicitly reloading the
+# extension at chrome://extensions (or clearing the service worker cache).
+# A browser restart is NOT enough because Chrome caches the service worker.
 
 # Swift friction app:
 swift/AttendFriction/build.sh

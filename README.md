@@ -48,6 +48,11 @@ sudo ./install/install-system.sh
 After install, load the browser extension at `chrome://extensions/` →
 Developer mode → Load unpacked → select the `extension/` directory.
 
+NOTE: When making changes to the unpacked extension, you must reload it
+explicitly at `chrome://extensions` (click the reload button on the card).
+A plain browser restart is not enough because Chrome caches the service
+worker.
+
 If your browser ships with DNS-over-HTTPS on (Chrome does), turn it off at
 `chrome://settings/security` so `/etc/hosts` rules apply. Or rely on the
 extension and skip the system-wide daemon entirely.
@@ -86,6 +91,37 @@ attend resume
 attend status
 attend ls
 attend rm <id>
+```
+
+## Page RPC
+
+Inspect and control live browser tabs via the browser extension:
+
+```sh
+# List open tabs
+attend page tabs
+
+# Open a URL in a new tab (optionally in background)
+attend page open --url https://example.com --background
+
+# Open in a new unfocused window (for pages requiring visibility, e.g. tweet details)
+attend page open --url https://example.com --window
+
+# Navigate an existing tab
+attend page open --url https://example.com --tab-id 42
+
+# Scroll a tab (by pixels or to bottom)
+attend page scroll --tab-id 42 --by 1200
+attend page scroll --tab-id 42 --to-bottom
+
+# Close a tab
+attend page close --tab-id 42
+
+# Dump page outerHTML to a temp file
+attend page dump --tab-id 42
+
+# Execute JavaScript in a tab
+attend page exec --tab-id 42 --js 'document.title'
 ```
 
 ## Architecture
