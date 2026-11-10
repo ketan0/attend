@@ -194,10 +194,51 @@ function renderIntent(root, rule, onPass) {
   `;
   const ta = root.querySelector("textarea");
   const btn = root.querySelector("button");
-  ta.addEventListener("input", () => {
-    btn.disabled = ta.value.trim().length < 8;
+  let checking = false;
+  const sync = () => { btn.disabled = checking || ta.value.trim().length === 0; };
+  ta.addEventListener("input", sync);
+
+  const submit = async () => {
+    const reason = ta.value.trim();
+    if (!reason || checking) return;
+    checking = true;
+    ta.disabled = true;
+    btn.textContent = "checking…";
+    sync();
+    let verdict;
+    try {
+      verdict = await chrome.runtime.sendMessage({
+        type: "intent.check",
+        target: rule.target.value,
+        reason,
+      });
+    } catch (err) {
+      verdict = { available: false, unavailable_reason: String(err) };
+    }
+    checking = false;
+    ta.disabled = false;
+    btn.textContent = "proceed";
+    sync();
+    if (!verdict || !verdict.available) {
+      // Never lock the user out because the validator is down.
+      console.warn("attend: intent check unavailable, allowing:", verdict && verdict.unavailable_reason);
+      onPass();
+      return;
+    }
+    if (verdict.coherent) {
+      onPass();
+      return;
+    }
+    btn.classList.remove("attend-shake");
+    void btn.offsetWidth; // restart the animation on repeat rejections
+    btn.classList.add("attend-shake");
+    ta.focus();
+  };
+
+  btn.addEventListener("click", submit);
+  ta.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit(); }
   });
-  btn.addEventListener("click", onPass);
 }
 
 function renderPhrase(root, rule, onPass) {
