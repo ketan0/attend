@@ -137,10 +137,87 @@ struct TimerChallenge: View {
     }
 }
 
+// MARK: - Intent validation (TypeSafe Jev)
+
+/// Resolves TYPESAFE_API_KEY. attendd launches this helper from a root
+/// LaunchDaemon via `sudo -u`, so the user's shell environment is not
+/// inherited; fall back to sourcing the secrets file in a non-interactive zsh.
+/// The file is $ATTEND_SECRETS_FILE, or ~/monorepo/dotfiles/.secrets by default.
+func resolveTypeSafeKey() -> String? {
+    let env = ProcessInfo.processInfo.environment
+    if let key = env["TYPESAFE_API_KEY"], !key.isEmpty { return key }
+
+    let secrets = env["ATTEND_SECRETS_FILE"]
+        ?? (NSHomeDirectory() as NSString).appendingPathComponent("monorepo/dotfiles/.secrets")
+    guard FileManager.default.fileExists(atPath: secrets) else { return nil }
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+    proc.arguments = ["-c", "source \"$1\" >/dev/null 2>&1; printf %s \"$TYPESAFE_API_KEY\"", "zsh", secrets]
+    let out = Pipe()
+    proc.standardOutput = out
+    proc.standardError = FileHandle.nullDevice
+    do { try proc.run() } catch { return nil }
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    proc.waitUntilExit()
+    let key = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return key.isEmpty ? nil : key
+}
+
+enum IntentVerdict {
+    case coherent(Double)
+    case incoherent(Double)
+    case unavailable(String) // no key / network / API error: fail open
+}
+
+/// Asks Jev whether `reason` is a coherent reason to open `target`.
+func validateIntent(reason: String, target: String, key: String?) async -> IntentVerdict {
+    guard let key else { return .unavailable("no TYPESAFE_API_KEY") }
+    guard let url = URL(string: "https://api.typesafe.ai/v1/systemone") else {
+        return .unavailable("bad URL")
+    }
+    var req = URLRequest(url: url, timeoutInterval: 6)
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+    let body: [String: Any] = [
+        "model": "jev-latest",
+        "state": reason,
+        "questions": [
+            "coherent": [
+                "type": "noul",
+                "instructions": "Is this a coherent reason to open the \(target) app/website?",
+            ],
+        ],
+    ]
+    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+    do {
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else { return .unavailable("HTTP \(status)") }
+        guard
+            let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let answers = json["answers"] as? [String: Any],
+            let coherent = answers["coherent"] as? [String: Any],
+            let p = (coherent["noul"] as? NSNumber)?.doubleValue
+        else { return .unavailable("unexpected response") }
+        return p >= intentThreshold ? .coherent(p) : .incoherent(p)
+    } catch {
+        return .unavailable(error.localizedDescription)
+    }
+}
+
+let intentThreshold = 0.5
+
 struct IntentChallenge: View {
     let target: String
     let onPass: (String) -> Void
     @State private var text: String = ""
+    @State private var checking = false
+    @State private var feedback: String? = nil
+    @State private var apiKey: String? = nil
+    @State private var keyLoaded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -150,10 +227,45 @@ struct IntentChallenge: View {
                 .padding(8)
                 .background(Color.white.opacity(0.05))
                 .foregroundColor(.white)
+                .disabled(checking)
             HStack {
+                if let feedback {
+                    Text(feedback).foregroundColor(.orange).font(.callout)
+                }
                 Spacer()
-                Button("Proceed") { onPass(text) }
-                    .disabled(text.trimmingCharacters(in: .whitespaces).count < 8)
+                if checking { ProgressView().controlSize(.small) }
+                Button(checking ? "Checking…" : "Proceed") { submit() }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(checking || text.trimmingCharacters(in: .whitespaces).count < 8)
+            }
+        }
+        .task {
+            // Resolve the key off the main thread while the user types.
+            apiKey = await Task.detached { resolveTypeSafeKey() }.value
+            keyLoaded = true
+        }
+    }
+
+    func submit() {
+        let reason = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        checking = true
+        feedback = nil
+        Task {
+            if !keyLoaded {
+                apiKey = await Task.detached { resolveTypeSafeKey() }.value
+                keyLoaded = true
+            }
+            let verdict = await validateIntent(reason: reason, target: target, key: apiKey)
+            checking = false
+            switch verdict {
+            case .coherent:
+                onPass(reason)
+            case .incoherent:
+                feedback = "That doesn't read as a real reason to open \(target). Try again."
+            case .unavailable(let why):
+                // Never lock the user out because the validator is down.
+                FileHandle.standardError.write("attend: intent check unavailable (\(why)); allowing\n".data(using: .utf8)!)
+                onPass(reason)
             }
         }
     }
@@ -259,6 +371,21 @@ func quitTargetApp(_ target: String) {
     NSWorkspace.shared.runningApplications
         .filter { $0.localizedName == target }
         .forEach { _ = $0.terminate() }
+}
+
+// Debug: `AttendFriction --target Slack --check-intent "reason"` prints the
+// Jev verdict for a reason and exits, without showing any window.
+if let i = CommandLine.arguments.firstIndex(of: "--check-intent"), i + 1 < CommandLine.arguments.count {
+    let reason = CommandLine.arguments[i + 1]
+    let target = FrictionConfig.parse(CommandLine.arguments).target
+    let sem = DispatchSemaphore(value: 0)
+    Task {
+        let verdict = await validateIntent(reason: reason, target: target, key: resolveTypeSafeKey())
+        print(verdict)
+        sem.signal()
+    }
+    sem.wait()
+    exit(0)
 }
 
 let cfg = FrictionConfig.parse(CommandLine.arguments)
