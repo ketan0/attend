@@ -91,6 +91,19 @@
   cursor: pointer;
 }
 
+#attend-overlay .attend-btn.attend-shake {
+  animation: attend-shake 0.4s linear;
+}
+
+@keyframes attend-shake {
+  0%, 100% { transform: translateX(0); }
+  16% { transform: translateX(8px); }
+  33% { transform: translateX(-8px); }
+  50% { transform: translateX(8px); }
+  66% { transform: translateX(-8px); }
+  83% { transform: translateX(8px); }
+}
+
 #attend-overlay .attend-btn:disabled {
   background: #444;
   color: #888;

@@ -87,7 +87,7 @@ struct ChallengeView: View {
                 case .timer:
                     TimerChallenge(seconds: cfg.timerSeconds) { onClose(true, nil) }
                 case .intent:
-                    IntentChallenge(target: cfg.target) { intent in
+                    IntentChallenge(target: cfg.target, daemonURL: cfg.daemonURL) { intent in
                         onClose(true, intent)
                     }
                 case .phrase:
@@ -137,32 +137,10 @@ struct TimerChallenge: View {
     }
 }
 
-// MARK: - Intent validation (TypeSafe Jev)
-
-/// Resolves TYPESAFE_API_KEY. attendd launches this helper from a root
-/// LaunchDaemon via `sudo -u`, so the user's shell environment is not
-/// inherited; fall back to sourcing the secrets file in a non-interactive zsh.
-/// The file is $ATTEND_SECRETS_FILE, or ~/monorepo/dotfiles/.secrets by default.
-func resolveTypeSafeKey() -> String? {
-    let env = ProcessInfo.processInfo.environment
-    if let key = env["TYPESAFE_API_KEY"], !key.isEmpty { return key }
-
-    let secrets = env["ATTEND_SECRETS_FILE"]
-        ?? (NSHomeDirectory() as NSString).appendingPathComponent("monorepo/dotfiles/.secrets")
-    guard FileManager.default.fileExists(atPath: secrets) else { return nil }
-
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
-    proc.arguments = ["-c", "source \"$1\" >/dev/null 2>&1; printf %s \"$TYPESAFE_API_KEY\"", "zsh", secrets]
-    let out = Pipe()
-    proc.standardOutput = out
-    proc.standardError = FileHandle.nullDevice
-    do { try proc.run() } catch { return nil }
-    let data = out.fileHandleForReading.readDataToEndOfFile()
-    proc.waitUntilExit()
-    let key = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    return key.isEmpty ? nil : key
-}
+// MARK: - Intent validation
+//
+// attendd owns the TypeSafe Jev call (POST /v1/intent/check) so the native
+// window and the browser extension share one prompt and one API key.
 
 enum IntentVerdict {
     case coherent(Double)
@@ -170,45 +148,31 @@ enum IntentVerdict {
     case unavailable(String) // no key / network / API error: fail open
 }
 
-/// Asks Jev whether `reason` is a coherent reason to open `target`.
-func validateIntent(reason: String, target: String, key: String?) async -> IntentVerdict {
-    guard let key else { return .unavailable("no TYPESAFE_API_KEY") }
-    guard let url = URL(string: "https://api.typesafe.ai/v1/systemone") else {
-        return .unavailable("bad URL")
+/// Asks attendd whether `reason` is a coherent reason to open `target`.
+func validateIntent(reason: String, target: String, daemonURL: String) async -> IntentVerdict {
+    guard let url = URL(string: "\(daemonURL)/v1/intent/check") else {
+        return .unavailable("bad daemon URL")
     }
-    var req = URLRequest(url: url, timeoutInterval: 6)
+    var req = URLRequest(url: url, timeoutInterval: 8)
     req.httpMethod = "POST"
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-    let body: [String: Any] = [
-        "model": "jev-latest",
-        "state": reason,
-        "questions": [
-            "coherent": [
-                "type": "noul",
-                "instructions": "Is this a coherent reason to open the \(target) app/website?",
-            ],
-        ],
-    ]
-    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["target": target, "reason": reason])
 
     do {
         let (data, resp) = try await URLSession.shared.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200 else { return .unavailable("HTTP \(status)") }
-        guard
-            let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let answers = json["answers"] as? [String: Any],
-            let coherent = answers["coherent"] as? [String: Any],
-            let p = (coherent["noul"] as? NSNumber)?.doubleValue
-        else { return .unavailable("unexpected response") }
-        return p >= intentThreshold ? .coherent(p) : .incoherent(p)
+        guard status == 200,
+              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return .unavailable("daemon HTTP \(status)") }
+        guard json["available"] as? Bool == true else {
+            return .unavailable(json["unavailable_reason"] as? String ?? "unavailable")
+        }
+        let p = (json["probability"] as? NSNumber)?.doubleValue ?? 0
+        return json["coherent"] as? Bool == true ? .coherent(p) : .incoherent(p)
     } catch {
         return .unavailable(error.localizedDescription)
     }
 }
-
-let intentThreshold = 0.5
 
 /// Horizontal "nope" shake, as on a rejected password field. Animate
 /// `shakes` up by 1 to play one shake.
@@ -225,12 +189,11 @@ struct Shake: GeometryEffect {
 
 struct IntentChallenge: View {
     let target: String
+    let daemonURL: String
     let onPass: (String) -> Void
     @State private var text: String = ""
     @State private var checking = false
     @State private var shakes: CGFloat = 0
-    @State private var apiKey: String? = nil
-    @State private var keyLoaded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -250,22 +213,13 @@ struct IntentChallenge: View {
                     .modifier(Shake(shakes: shakes))
             }
         }
-        .task {
-            // Resolve the key off the main thread while the user types.
-            apiKey = await Task.detached { resolveTypeSafeKey() }.value
-            keyLoaded = true
-        }
     }
 
     func submit() {
         let reason = text.trimmingCharacters(in: .whitespacesAndNewlines)
         checking = true
         Task {
-            if !keyLoaded {
-                apiKey = await Task.detached { resolveTypeSafeKey() }.value
-                keyLoaded = true
-            }
-            let verdict = await validateIntent(reason: reason, target: target, key: apiKey)
+            let verdict = await validateIntent(reason: reason, target: target, daemonURL: daemonURL)
             checking = false
             switch verdict {
             case .coherent:
@@ -387,10 +341,10 @@ func quitTargetApp(_ target: String) {
 // Jev verdict for a reason and exits, without showing any window.
 if let i = CommandLine.arguments.firstIndex(of: "--check-intent"), i + 1 < CommandLine.arguments.count {
     let reason = CommandLine.arguments[i + 1]
-    let target = FrictionConfig.parse(CommandLine.arguments).target
+    let checkCfg = FrictionConfig.parse(CommandLine.arguments)
     let sem = DispatchSemaphore(value: 0)
     Task {
-        let verdict = await validateIntent(reason: reason, target: target, key: resolveTypeSafeKey())
+        let verdict = await validateIntent(reason: reason, target: checkCfg.target, daemonURL: checkCfg.daemonURL)
         print(verdict)
         sem.signal()
     }

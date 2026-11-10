@@ -174,6 +174,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     poll().then(() => sendResponse({ ok: true }));
     return true; // async response
   }
+  if (msg && msg.type === "intent.check") {
+    checkIntent(msg.target, msg.reason).then(sendResponse);
+    return true; // async response
+  }
   if (msg && msg.type === "net.captured") {
     const tabId = sender && sender.tab && sender.tab.id;
     if (tabId) {
@@ -793,3 +797,23 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 // And once on script load — the import is itself a wake.
 ensurePageJobLoop();
+
+// --- intent check -------------------------------------------------------------
+//
+// The friction overlay asks attendd whether a typed reason is coherent
+// (TypeSafe Jev, run daemon-side so the API key never reaches the browser).
+// Any failure resolves as unavailable, which the overlay treats as a pass.
+async function checkIntent(target, reason) {
+  try {
+    const resp = await fetch(`${DAEMON_URL}/v1/intent/check`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target, reason }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!resp.ok) return { available: false, unavailable_reason: `daemon HTTP ${resp.status}` };
+    return await resp.json();
+  } catch (err) {
+    return { available: false, unavailable_reason: String(err) };
+  }
+}

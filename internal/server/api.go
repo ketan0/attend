@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ketan0/attend/internal/intent"
 	"github.com/ketan0/attend/internal/jobs"
 	"github.com/ketan0/attend/internal/rules"
 	"github.com/ketan0/attend/internal/store"
@@ -40,6 +41,14 @@ type Server struct {
 	PageJobs *jobs.Queue
 	// Version is reported by /v1/status; harmless if empty.
 	Version string
+	// Intent judges friction reasons (POST /v1/intent/check). Nil means the
+	// check is unavailable and callers fail open.
+	Intent IntentChecker
+}
+
+// IntentChecker judges whether a reason is a coherent reason to open target.
+type IntentChecker interface {
+	Check(ctx context.Context, target, reason string) intent.Verdict
 }
 
 // New constructs a Server with sensible defaults.
@@ -51,6 +60,7 @@ func New(s store.Store) *Server {
 		NewInjectionID: defaultInjectionID,
 		NewFocusID:     defaultFocusID,
 		PageJobs:       jobs.New(16),
+		Intent:         intent.New(),
 	}
 }
 
@@ -81,6 +91,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/resume", s.handleResume)
 	mux.HandleFunc("POST /v1/enforce", s.handleEnforce)
 	mux.HandleFunc("POST /v1/friction/result", s.handleFrictionResult)
+	mux.HandleFunc("POST /v1/intent/check", s.handleIntentCheck)
 
 	mux.HandleFunc("GET /v1/focuses", s.handleListFocuses)
 	mux.HandleFunc("POST /v1/focuses", s.handleCreateFocus)
@@ -494,6 +505,29 @@ func (s *Server) handleFrictionResult(w http.ResponseWriter, r *http.Request) {
 		Passed:        true,
 		CooldownUntil: &expiry,
 	})
+}
+
+// IntentCheckRequest is the body of POST /v1/intent/check.
+type IntentCheckRequest struct {
+	Target string `json:"target"`
+	Reason string `json:"reason"`
+}
+
+func (s *Server) handleIntentCheck(w http.ResponseWriter, r *http.Request) {
+	var req IntentCheckRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Target) == "" || strings.TrimSpace(req.Reason) == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_input", "target and reason are required")
+		return
+	}
+	if s.Intent == nil {
+		writeJSON(w, http.StatusOK, intent.Verdict{Reason: "intent checker not configured"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.Intent.Check(r.Context(), req.Target, req.Reason))
 }
 
 func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
