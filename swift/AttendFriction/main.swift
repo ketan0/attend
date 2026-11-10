@@ -210,12 +210,25 @@ func validateIntent(reason: String, target: String, key: String?) async -> Inten
 
 let intentThreshold = 0.5
 
+/// Horizontal "nope" shake, as on a rejected password field. Animate
+/// `shakes` up by 1 to play one shake.
+struct Shake: GeometryEffect {
+    var shakes: CGFloat
+    var animatableData: CGFloat {
+        get { shakes }
+        set { shakes = newValue }
+    }
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        ProjectionTransform(CGAffineTransform(translationX: 8 * sin(shakes * .pi * 6), y: 0))
+    }
+}
+
 struct IntentChallenge: View {
     let target: String
     let onPass: (String) -> Void
     @State private var text: String = ""
     @State private var checking = false
-    @State private var feedback: String? = nil
+    @State private var shakes: CGFloat = 0
     @State private var apiKey: String? = nil
     @State private var keyLoaded = false
 
@@ -229,14 +242,12 @@ struct IntentChallenge: View {
                 .foregroundColor(.white)
                 .disabled(checking)
             HStack {
-                if let feedback {
-                    Text(feedback).foregroundColor(.orange).font(.callout)
-                }
                 Spacer()
                 if checking { ProgressView().controlSize(.small) }
                 Button(checking ? "Checking…" : "Proceed") { submit() }
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(checking || text.trimmingCharacters(in: .whitespaces).count < 8)
+                    .modifier(Shake(shakes: shakes))
             }
         }
         .task {
@@ -249,7 +260,6 @@ struct IntentChallenge: View {
     func submit() {
         let reason = text.trimmingCharacters(in: .whitespacesAndNewlines)
         checking = true
-        feedback = nil
         Task {
             if !keyLoaded {
                 apiKey = await Task.detached { resolveTypeSafeKey() }.value
@@ -261,7 +271,7 @@ struct IntentChallenge: View {
             case .coherent:
                 onPass(reason)
             case .incoherent:
-                feedback = "That doesn't read as a real reason to open \(target). Try again."
+                withAnimation(.linear(duration: 0.4)) { shakes += 1 }
             case .unavailable(let why):
                 // Never lock the user out because the validator is down.
                 FileHandle.standardError.write("attend: intent check unavailable (\(why)); allowing\n".data(using: .utf8)!)
