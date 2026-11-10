@@ -246,7 +246,7 @@ struct IntentChallenge: View {
                 if checking { ProgressView().controlSize(.small) }
                 Button(checking ? "Checking…" : "Proceed") { submit() }
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(checking || text.trimmingCharacters(in: .whitespaces).count < 8)
+                    .disabled(checking || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .modifier(Shake(shakes: shakes))
             }
         }
