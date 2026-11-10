@@ -106,6 +106,9 @@ struct ChallengeView: View {
             .padding(48)
             .frame(maxWidth: 600)
         }
+        // The screen is always black, so controls must use dark styling even
+        // when the system appearance is Light.
+        .preferredColorScheme(.dark)
     }
 }
 
@@ -311,6 +314,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         window.level = .screenSaver
         window.isOpaque = true
         window.backgroundColor = .black
+        window.appearance = NSAppearance(named: .darkAqua)
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.contentView = NSHostingView(rootView: view)
         window.makeKeyAndOrderFront(nil)
