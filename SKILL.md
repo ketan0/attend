@@ -145,11 +145,19 @@ Pick **at most one** of the four scope flags. Omit all four → always active.
 
 | Level | Challenge | Notes |
 |---|---|---|
-| `intent` | type 8+ chars of why you're opening this | best default — forces articulation |
+| `intent` | type why you're opening this; the reason must be judged coherent for the target | best default — forces articulation |
 | `timer` | wait N seconds (`--timer-seconds 30`) | passive, easiest to pass |
 | `phrase` | type a specific phrase (`--phrase "I am opening Twitter on purpose"`) | high friction without a hard block |
 | `math` | solve a × b | quick to pass once you start |
 | `breath` | breathing countdown (`--timer-seconds 30`) | calmer alternative to `timer` |
+
+`intent` reasons are checked by `POST /v1/intent/check` with body
+`{"target": "...", "reason": "..."}`, which asks TypeSafe's Jev model and
+returns `{"available", "coherent", "probability", "unavailable_reason"}`. The
+daemon reads `TYPESAFE_API_KEY` from its environment, or by sourcing a secrets
+file as the console user (`$ATTEND_SECRETS_FILE`; the default is set in
+`internal/intent/intent.go`). When `available` is false the friction screens
+let the user through. The reason text and target are sent to TypeSafe.
 
 Cooldown after passing: default **5 minutes**, set with `--cooldown 1h`.
 
